@@ -2784,6 +2784,7 @@ struct ipa3_context {
 	u8 ippt_pdninfo_refcnt;
 	atomic_t is_suspend_mode_enabled;
 	bool print_skb_on_wakeup;
+	bool is_rc_log_enabled;
 };
 
 struct ipa3_plat_drv_res {
