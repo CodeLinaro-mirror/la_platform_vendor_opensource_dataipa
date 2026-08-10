@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/device.h>
 #include <linux/sysfs.h>
+#include <linux/spinlock.h>
 #include <linux/msm_ipa.h>
 #include "ipahal.h"
 
@@ -350,14 +351,14 @@ struct ipa_rc_wlan_info {
  *         Delayed work structure associated with the RC
  *         workqueue, used for time-based or deferred execution.
  *
- * @rc_lock: RC context mutex.
+ * @rc_lock: RC context spinlock.
  *          Protects IPA RC context data accessed from
- *          workqueue and other execution paths.
+ *          workqueue, NAPI/softirq Rx path and other execution paths.
  */
 struct ipa_rc_wq_ctx {
 	struct workqueue_struct *rc_wq;
 	struct delayed_work dwork;
-	struct mutex rc_lock;
+	spinlock_t rc_lock;
 };
 
 /* IPA RC global context and state */
