@@ -19,6 +19,7 @@
 
 struct ipa_rc_queue rc_list;
 struct ipa_rc_wlan_info ipa_rc_wlan_info;
+EXPORT_SYMBOL(ipa_rc_wlan_info);
 unsigned int query_timer = 1000; // is 1000 milliseconds;
 
 const char * const ipa_rc_client_names[MAX_RC_CLIENTS] = {
@@ -27,6 +28,7 @@ const char * const ipa_rc_client_names[MAX_RC_CLIENTS] = {
 
 /* Global context pointer */
 struct ipa_rc_wq_ctx *rc_ctx;
+EXPORT_SYMBOL(rc_ctx);
 static bool has_ul_dl_rule, modem_rule;
 /*
  * Latch (per eth port) once that eth prod pipe has been observed carrying a
@@ -283,14 +285,14 @@ bool is_wlan_sta_pkt(struct ipahal_pkt_status *status)
 	if(ipa3_ctx->is_rc_log_enabled)
 		IPADBG("status metadata: %d\n", ntohl(status->metadata));
 
-	mutex_lock(&rc_ctx->rc_lock);
+	spin_lock_bh(&rc_ctx->rc_lock);
 	list_for_each_entry(it, &ipa_rc_wlan_info.head, link) {
 		if(it->metadata_mask && (((it->metadata) & (it->metadata_mask)) == (ntohl(status->metadata) & (it->metadata_mask)))) {
-			mutex_unlock(&rc_ctx->rc_lock);
+			spin_unlock_bh(&rc_ctx->rc_lock);
 			return it->wlan_msg_type == WLAN_STA_CONNECT;
 		}
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
+	spin_unlock_bh(&rc_ctx->rc_lock);
 
 	if(ipa3_ctx->is_rc_log_enabled)
 		IPADBG("can't find sta pkt\n");
@@ -336,11 +338,6 @@ bool is_tcp_syn_rule(struct ipa_rule_attrib *attrib)
 
 static bool is_dst_multi_or_broadcast_host(struct ipa_rule_attrib *attrib, enum ipa_ip_type ip)
 {
-	/* Only IPv4 supported currently */
-	if (ip != IPA_IP_v4) {
-		return false;
-	}
-
 	const uint32_t dst_addr = attrib->u.v4.dst_addr;
 	const uint32_t dst_mask = attrib->u.v4.dst_addr_mask;
 
@@ -351,6 +348,10 @@ static bool is_dst_multi_or_broadcast_host(struct ipa_rule_attrib *attrib, enum 
 
 	const bool is_limited_broadcast =
 		(dst_addr == 0xFFFFFFFFu) && (dst_mask == 0xFFFFFFFFu);
+
+	/* Only IPv4 supported currently */
+	if (ip != IPA_IP_v4)
+		return false;
 
 	return is_multicast_block || is_limited_broadcast;
 }
@@ -517,7 +518,10 @@ void ipa_rc_query_chan(enum ipa_client_type clnt, int chan, struct chan_param_mo
 	chan_params->client = clnt;
 	chan_params->ch_id = chan;
 
+	IPA_ACTIVE_CLIENTS_INC_EP(clnt);
 	gsi_dump_ch_info(chan, ee, chan_params);
+	IPA_ACTIVE_CLIENTS_DEC_EP(clnt);
+
 	return;
 }
 
@@ -604,7 +608,7 @@ enum ipa_rc_state_err ipa_rc_detect_chan_stall(enum ipa_client_type client,
 void ipa_rc_query_detect_chan_n(struct ipa_rc_health_monitor *ipa_state_info)
 {
 	int chan, i, idx;
-	enum ipa_rc_state_err status = IPA_HEALTH_OK;;
+	enum ipa_rc_state_err status = IPA_HEALTH_OK;
 	struct chan_param_monitor chan_params;
 
 	for (i = 1; i < IPA_CLIENT_MAX; i+=2) {
@@ -782,6 +786,12 @@ bool is_nat_present(void)
 	bool entry_zeroed, entry_valid;
 	char *pdn_entry;
 	bool ret = false;
+	struct ipa3_nat_ipv6ct_common_mem *ndev = &ipa3_ctx->nat_mem.dev;
+	struct ipa3_nat_mem *nm_ptr = (struct ipa3_nat_mem *) ndev;
+	bool any_table_active = (nm_ptr->ddr_in_use || nm_ptr->sram_in_use);
+
+	if (!ndev->is_dev_init || !ndev->is_hw_init || !any_table_active)
+		return false;
 
 	/* serialize with ipa3_del_nat_table() to prevent use-after-free on pdn_mem */
 	mutex_lock(&ipa3_ctx->nat_mem.dev.lock);
@@ -822,7 +832,7 @@ int is_wlan_flt_rule_ordered(int pipe_num, struct ipa3_flt_tbl *tbl, enum ipa_ip
 	int has_sta_rule = 0;
 	struct ipa3_flt_entry *entry = NULL;
 
-	mutex_lock(&rc_ctx->rc_lock);
+	spin_lock_bh(&rc_ctx->rc_lock);
 	list_for_each_entry(it, &ipa_rc_wlan_info.head, link) {
 		list_for_each_entry(entry, &tbl->head_flt_rule_list, link) {
 			if(it->metadata == entry->rule.attrib.meta_data) {
@@ -837,7 +847,7 @@ int is_wlan_flt_rule_ordered(int pipe_num, struct ipa3_flt_tbl *tbl, enum ipa_ip
 			}
 		}
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
+	spin_unlock_bh(&rc_ctx->rc_lock);
 
 	if(!has_sta_rule && is_nat_present()) {
 		IPADBG("has_sta_rule: %d\n", has_sta_rule);
@@ -932,13 +942,16 @@ void ipa_rc_detect_flt_order(struct ipa_rc_health_monitor *ipa_state_info, enum 
 void ipa_rc_nat_init(struct ipa_rc_health_monitor *ipa_state_info)
 {
 	enum ipa_rc_state_err cur_status = IPA_HEALTH_OK;
+	struct ipa3_nat_ipv6ct_common_mem *ndev;
+	struct ipa3_nat_mem *nm_ptr;
+	bool any_table_active;
 
 	if(!has_ul_dl_rule && !modem_rule)
 		return;
 
-	struct ipa3_nat_ipv6ct_common_mem *ndev = &ipa3_ctx->nat_mem.dev;
-	struct ipa3_nat_mem *nm_ptr = (struct ipa3_nat_mem *) ndev;
-	bool any_table_active = (nm_ptr->ddr_in_use || nm_ptr->sram_in_use);
+	ndev = &ipa3_ctx->nat_mem.dev;
+	nm_ptr = (struct ipa3_nat_mem *) ndev;
+	any_table_active = (nm_ptr->ddr_in_use || nm_ptr->sram_in_use);
 
 	if (!ndev->is_dev_init || !ndev->is_hw_init || !any_table_active) {
 		if(ipa3_ctx->is_rc_log_enabled)
@@ -1118,7 +1131,7 @@ int ipa_rc_init(void)
 	memset(chan_info, 0, sizeof(chan_info));
 	INIT_DELAYED_WORK(&rc_ctx->dwork, ipa_rc_work_handler);
 	rc_list_init(&rc_list);
-	mutex_init(&rc_ctx->rc_lock);
+	spin_lock_init(&rc_ctx->rc_lock);
 	INIT_LIST_HEAD(&ipa_rc_wlan_info.head);
 	ipa_rc_wlan_info.size = 0;
 
@@ -1135,16 +1148,20 @@ int ipa_rc_init(void)
 void ipa_rc_deinit(void)
 {
 	struct ipa_rc_wlan_intf_info *entry, *tmp;
+	struct list_head free_list;
 
 	rc_list_clear(&rc_list);
 
-	mutex_lock(&rc_ctx->rc_lock);
-	list_for_each_entry_safe(entry, tmp, &ipa_rc_wlan_info.head, link) {
+	INIT_LIST_HEAD(&free_list);
+	spin_lock_bh(&rc_ctx->rc_lock);
+	list_splice_init(&ipa_rc_wlan_info.head, &free_list);
+	ipa_rc_wlan_info.size = 0;
+	spin_unlock_bh(&rc_ctx->rc_lock);
+
+	list_for_each_entry_safe(entry, tmp, &free_list, link) {
 		list_del_init(&entry->link);
-		ipa_rc_wlan_info.size--;
 		kfree(entry);
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
 
 	if(ipa_kobj) {
 		sysfs_remove_group(ipa_kobj, &hm_attr_group);

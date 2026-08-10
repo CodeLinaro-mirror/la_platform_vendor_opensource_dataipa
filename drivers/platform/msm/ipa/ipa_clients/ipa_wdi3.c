@@ -323,6 +323,7 @@ int ipa_wdi_reg_intf_per_inst(
 	struct ipa_tx_intf tx;
 	struct ipa_rx_intf rx;
 	struct ipa_rc_wlan_intf_info *wlan_intf;
+	struct ipa_rc_wlan_intf_info *new_wlan_intf = NULL;
 	struct ipa_ioc_tx_intf_prop tx_prop[4];
 	struct ipa_ioc_rx_intf_prop rx_prop[4];
 	char iface_name[IPA_RESOURCE_NAME_MAX] = {'\0'};
@@ -465,7 +466,18 @@ int ipa_wdi_reg_intf_per_inst(
 
  	rx_prop[0].hdr_l2_type = in->hdr_info[0].hdr_type;
  	if (in->is_meta_data_valid) {
-		mutex_lock(&rc_ctx->rc_lock);
+		/* Preallocate outside the spinlock since rc_lock is also
+		 * taken from softirq context (Rx path); freed below if an
+		 * existing entry is found instead.
+		 */
+		new_wlan_intf = kzalloc(sizeof(*new_wlan_intf), GFP_KERNEL);
+		if (!new_wlan_intf) {
+			WARN(1, "Kzalloc failed\n");
+			ret = -ENOMEM;
+			goto fail_wlan_intf;
+		}
+
+		spin_lock_bh(&rc_ctx->rc_lock);
 		list_for_each_entry(wlan_intf, &ipa_rc_wlan_info.head, link) {
 			if(strcmp(wlan_intf->name, in->netdev_name) == 0) {
 				wlan_intf->metadata_mask = in->meta_data_mask;
@@ -476,13 +488,7 @@ int ipa_wdi_reg_intf_per_inst(
 			}
 		}
 		if(!found) {
-			wlan_intf = kzalloc(sizeof(*wlan_intf), GFP_KERNEL);
-			if (!wlan_intf) {
-				WARN(1, "Kzalloc failed\n");
-				mutex_unlock(&rc_ctx->rc_lock);
-				return -ENOMEM;
-			}
-
+			wlan_intf = new_wlan_intf;
 			strlcpy(wlan_intf->name, in->netdev_name,
 					sizeof(wlan_intf->name));
 			wlan_intf->metadata_mask = in->meta_data_mask;
@@ -491,8 +497,10 @@ int ipa_wdi_reg_intf_per_inst(
 			INIT_LIST_HEAD(&wlan_intf->link);
 			list_add(&wlan_intf->link, &ipa_rc_wlan_info.head);
 			ipa_rc_wlan_info.size++;
+			new_wlan_intf = NULL;
 		}
-		mutex_unlock(&rc_ctx->rc_lock);
+		spin_unlock_bh(&rc_ctx->rc_lock);
+		kfree(new_wlan_intf);
 
  		rx_prop[0].attrib.attrib_mask |= IPA_FLT_META_DATA;
  		rx_prop[0].attrib.meta_data = in->meta_data;
@@ -562,6 +570,26 @@ int ipa_wdi_reg_intf_per_inst(
 	mutex_unlock(&ipa_wdi_ctx_list[in->hdl]->lock);
 	return 0;
 
+fail_wlan_intf:
+	{
+		struct ipa_ioc_del_hdr *del_hdr;
+		u32 del_len = sizeof(*del_hdr) + num_hdr * sizeof(struct ipa_hdr_del);
+
+		del_hdr = kzalloc(del_len, GFP_KERNEL);
+		if (del_hdr) {
+			del_hdr->commit = 1;
+			del_hdr->num_hdls = num_hdr;
+			for (i = 0; i < num_hdr; i++)
+				del_hdr->hdl[i].hdl = new_intf->partial_hdr_hdl[i];
+
+			if (ipa_del_hdr(del_hdr))
+				IPA_WDI_ERR("fail to delete partial header on cleanup\n");
+
+			kfree(del_hdr);
+		} else {
+			IPA_WDI_ERR("fail to alloc %d bytes for hdr cleanup\n", del_len);
+		}
+	}
 fail_commit_hdr:
 	kfree(hdr);
 fail_alloc_hdr:
@@ -1223,6 +1251,7 @@ int ipa_wdi_cleanup_per_inst(ipa_wdi_hdl_t hdl)
 	struct ipa_ioc_del_hdr *hdr = NULL;
 	int i, len, num_hdr;
 	struct ipa_rc_wlan_intf_info *wlan_intf, *tmp;
+	struct list_head free_list;
 
 	if (hdl < 0 || hdl >= IPA_WDI_INST_MAX) {
 		IPA_WDI_ERR("Invalid Handle %d\n", hdl);
@@ -1245,17 +1274,22 @@ int ipa_wdi_cleanup_per_inst(ipa_wdi_hdl_t hdl)
 	}
 
 	num_hdr = ipa_wdi_ctx_list[hdl]->is_rx1_used ? 4 : 2;
-	mutex_lock(&rc_ctx->rc_lock);
+	INIT_LIST_HEAD(&free_list);
+	spin_lock_bh(&rc_ctx->rc_lock);
 	/* clear HM wlan intf entries owned by this instance handle */
 	list_for_each_entry_safe(wlan_intf, tmp,
 		&ipa_rc_wlan_info.head, link) {
 		if (wlan_intf->hdl == hdl) {
-			list_del(&wlan_intf->link);
+			list_move(&wlan_intf->link, &free_list);
 			ipa_rc_wlan_info.size--;
-			kfree(wlan_intf);
 		}
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
+	spin_unlock_bh(&rc_ctx->rc_lock);
+
+	list_for_each_entry_safe(wlan_intf, tmp, &free_list, link) {
+		list_del_init(&wlan_intf->link);
+		kfree(wlan_intf);
+	}
 
 	/* clear interface list */
 	list_for_each_entry_safe(entry, next,

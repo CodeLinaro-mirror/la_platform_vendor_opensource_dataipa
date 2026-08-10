@@ -353,7 +353,7 @@ static void set_current_threshold(void)
 			spin_unlock_irqrestore(&ipa_pm_ctx->clk_scaling.lock,
 				 flags);
 			clk->current_threshold = exception->threshold;
-			IPA_PM_DBG("Exception %d set\n", i);
+			IPA_PM_DBG_LOW("Exception %d set\n", i);
 			return;
 		}
 	}
