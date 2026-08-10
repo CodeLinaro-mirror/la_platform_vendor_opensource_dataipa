@@ -27,28 +27,43 @@ static void print_testcases(void)
 
 static void ipa_test_eth_chan_not_start(enum ipa_client_type client)
 {
-	ipa_uc_offload_disconn_pipes_internal((u32)IPA_UC_NTN);
-	return;
-}
-
-static void ipa_test_wlan_chan_not_start(enum ipa_client_type client)
-{
 	int chan, ep_idx, result;
 
 	ep_idx = ipa_get_ep_mapping(client);
 	chan = ipa3_get_chan_by_client(client);
 
-	IPADBG("ep: %d chan: %d\n", ep_idx, chan);
+	IPADBG("ep: %d\n", ep_idx);
 
 	result = ipa3_disable_data_path(ep_idx);
 	if (result) {
-		IPAERR("disable data path failed clnt=%d.\n", ep_idx);
+		IPAERR("disable data path failed.\n");
+		return;
+	}
+
+	result = ipa_stop_gsi_channel(ep_idx);
+	if (result)
+		IPAERR("failed to stop gsi chan %d\n", chan);
+
+	return;
+}
+
+static void ipa_test_wlan_chan_not_start(enum ipa_client_type client)
+{
+	int ep_idx, result;
+
+	ep_idx = ipa_get_ep_mapping(client);
+
+	IPADBG("ep: %d\n", ep_idx);
+
+	result = ipa3_disable_data_path(ep_idx);
+	if (result) {
+		IPAERR("disable data path failed pipe %d.\n", ep_idx);
 		return;
 	}
 
 	result = ipa3_stop_gsi_channel(ep_idx);
 	if (result)
-		IPAERR("failed to stop gsi chanl %d\n", ep_idx);
+		IPAERR("failed to stop pipe %d\n", ep_idx);
 
 	return;
 }
@@ -245,7 +260,7 @@ static void ipa_test_flt_order(enum ipa_client_type client, uint32_t *metadata)
 	flt_rule_entry.rule.action = IPA_PASS_TO_SRC_NAT;
 	flt_rule_entry.rule.retain_hdr = false;
 	flt_rule_entry.rule.hashable = 0;
-	flt_rule_entry.rule.rule_id = 530;
+	flt_rule_entry.rule.rule_id = 800;
 	flt_rule_entry.rule.eq_attrib_type = true;
 	if(metadata) {
 		flt_rule_entry.rule.attrib.meta_data = *metadata;
@@ -272,15 +287,21 @@ static void ipa_test_eth_flt_order(void)
 static void ipa_test_wlan_ap_flt_order(void)
 {
 	struct ipa_rc_wlan_intf_info *it;
+	uint32_t metadata;
+	bool found = false;
 
-	mutex_lock(&rc_ctx->rc_lock);
+	spin_lock_bh(&rc_ctx->rc_lock);
 	list_for_each_entry(it, &ipa_rc_wlan_info.head, link) {
 		if(it->wlan_msg_type == WLAN_AP_CONNECT) {
-			ipa_test_flt_order(IPA_CLIENT_WLAN2_PROD, &it->metadata);
+			metadata = it->metadata;
+			found = true;
 			break;
 		}
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
+	spin_unlock_bh(&rc_ctx->rc_lock);
+
+	if(found)
+		ipa_test_flt_order(IPA_CLIENT_WLAN2_PROD, &metadata);
 	return;
 }
 
@@ -352,6 +373,8 @@ static void ipa_test_sta_flt_order(enum ipa_client_type client, uint32_t *metada
 static void ipa_test_wlan_sta_flt_order_lvl2(void)
 {
 	struct ipa_rc_wlan_intf_info *it;
+	uint32_t metadata;
+	bool found = false;
 	int pipe;
 
 	pipe = ipa3_get_ep_mapping(IPA_CLIENT_WLAN2_PROD);
@@ -360,20 +383,26 @@ static void ipa_test_wlan_sta_flt_order_lvl2(void)
 		return;
 	}
 
-	mutex_lock(&rc_ctx->rc_lock);
+	spin_lock_bh(&rc_ctx->rc_lock);
 	list_for_each_entry(it, &ipa_rc_wlan_info.head, link) {
 		if(it->wlan_msg_type == WLAN_STA_CONNECT) {
-			ipa_test_sta_flt_order(IPA_CLIENT_WLAN2_PROD, &it->metadata);
+			metadata = it->metadata;
+			found = true;
 			break;
 		}
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
+	spin_unlock_bh(&rc_ctx->rc_lock);
+
+	if(found)
+		ipa_test_sta_flt_order(IPA_CLIENT_WLAN2_PROD, &metadata);
 	return;
 }
 
 static void ipa_test_nat_init()
 {
-	ipa3_nat_ipv6ct_free_mem(&ipa3_ctx->nat_mem.dev);
+	struct ipa_ioc_nat_ipv6ct_table_del del = { .table_index = 0 };
+
+	ipa3_del_nat_table(&del);
 	return;
 }
 

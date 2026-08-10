@@ -10561,8 +10561,10 @@ static int ipa3_post_init(const struct ipa3_plat_drv_res *resource_p,
 	complete_all(&ipa3_ctx->init_completion_obj);
 
 	ipa_ut_module_init();
-	ipa_rc_init();
-
+	if (ipa_rc_init())
+		IPAERR("ipa_rc_init failed, RC health monitor disabled\n");
+	else
+		queue_delayed_work(rc_ctx->rc_wq, &rc_ctx->dwork, msecs_to_jiffies(IPA_COLLECT_INTERVAL_MS));
 
 	/* Query MSI address. */
 	gsi_query_device_msi_addr(&ipa3_ctx->gsi_msi_addr);
@@ -11189,12 +11191,9 @@ ssize_t ipa3_update_config(const char *buff)
 
 	/* Prevent consequent calls from trying to load the FW again. */
 	if (ipa3_is_ready())
-		goto last;
+		return count;
 
 	ipa_fw_load_sm_handle_event(IPA_FW_LOAD_EVNT_FWFILE_READY);
-last:
-	queue_delayed_work(rc_ctx->rc_wq, &rc_ctx->dwork, msecs_to_jiffies(IPA_COLLECT_INTERVAL_MS));
-
 	return count;
 }
 

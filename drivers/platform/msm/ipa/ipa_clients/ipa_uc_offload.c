@@ -592,6 +592,7 @@ int ipa_uc_offload_disconn_pipes_internal(u32 clnt_hdl)
 
 	return ret;
 }
+EXPORT_SYMBOL(ipa_uc_offload_disconn_pipes_internal);
 
 static int ipa_uc_ntn_cleanup(struct ipa_uc_offload_ctx *ntn_ctx)
 {
