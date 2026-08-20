@@ -850,37 +850,49 @@ static int ipa3_setup_wdi3_gsi_channel(u8 is_smmu_enabled,
 						IPAERR("Incorrect bank id value %d Exceeding the 6bit range\n", info_smmu->rx_bank_id);
 						goto fail_write_scratch;
 					}
-					ch_scratch.wdi4.bank_id = info_smmu->rx_bank_id;
-					ch_scratch3.wdi4.bank_id = info_smmu->rx_bank_id;
-					IPADBG("bank_id = %d\n", ch_scratch.wdi4.bank_id);
+
+					if(info_smmu->client == IPA_CLIENT_WLAN_STABRG_CONS) {
+						ch_scratch.wdi4.bank_id = info_smmu->rx_bank_id;
+						ch_scratch3.wdi4.bank_id = info_smmu->rx_bank_id;
+						IPADBG("bank_id = %d\n", ch_scratch.wdi4.bank_id);
+					}
 					if(info_smmu->rx_pmac_id > IPA_WDI4_MAX_VALUE_OF_PMAC_ID) {
 						IPAERR("Incorrect pmac id value %d Exceeding the 2bit range\n", info_smmu->rx_pmac_id);
 						goto fail_write_scratch;
 					}
 					ch_scratch.wdi4.pmac_id = info_smmu->rx_pmac_id;
-					if(info_smmu->ast_index > IPA_WDI3_MAX_VALUE_OF_AST_IDX) {
-						IPAERR("Incorrect ast index value %d \n", info_smmu->ast_index);
-						goto fail_write_scratch;
+					if(info_smmu->client == IPA_CLIENT_WLAN_STABRG_CONS) {
+						if(info_smmu->ast_index > IPA_WDI3_MAX_VALUE_OF_AST_IDX) {
+							IPAERR("Incorrect ast index value %d \n", info_smmu->ast_index);
+							goto fail_write_scratch;
+						}
+						IPADBG("ast_index = %d\n", info_smmu->ast_index);
+						ch_scratch3.wdi4.ast_index = info_smmu->ast_index;
 					}
-					IPADBG("ast_index = %d\n", info_smmu->ast_index);
-					ch_scratch3.wdi4.ast_index = info_smmu->ast_index;
 				} else {
 					ch_scratch.wdi4.vdev_id = 0;
 					if(info->rx_bank_id > IPA_WDI3_MAX_VALUE_OF_BANK_ID) {
 						IPAERR("Incorrect bank id value %d Exceeding the 6bit range\n", info->rx_bank_id);
 						goto fail_write_scratch;
 					}
-					ch_scratch.wdi4.bank_id = info->rx_bank_id;
+					if(info->client == IPA_CLIENT_WLAN_STABRG_CONS) {
+						ch_scratch.wdi4.bank_id = info->rx_bank_id;
+						ch_scratch3.wdi4.bank_id = info->rx_bank_id;
+						IPADBG("bank_id = %d\n", ch_scratch.wdi4.bank_id);
+					}
 					if(info->rx_pmac_id > IPA_WDI4_MAX_VALUE_OF_PMAC_ID) {
 					IPAERR("Incorrect pmac id value %d Exceeding the 2bit range\n", info->rx_pmac_id);
 					goto fail_write_scratch;
 					}
 					ch_scratch.wdi4.pmac_id = info->rx_pmac_id;
-					if(info->ast_index > IPA_WDI3_MAX_VALUE_OF_AST_IDX) {
-						IPAERR("Incorrect ast index value %d\n", info->ast_index);
-						goto fail_write_scratch;
+					if(info->client == IPA_CLIENT_WLAN_STABRG_CONS) {
+						if(info->ast_index > IPA_WDI3_MAX_VALUE_OF_AST_IDX) {
+							IPAERR("Incorrect ast index value %d \n", info->ast_index);
+							goto fail_write_scratch;
+						}
+						IPADBG("ast_index = %d\n", info->ast_index);
+						ch_scratch3.wdi4.ast_index = info->ast_index;
 					}
-					ch_scratch3.wdi4.ast_index = info->ast_index;
 				}
 			} else { /*rx dir writing sratch specific to wdi4*/
 				memset(&gsi_scratch9, 0, sizeof(gsi_scratch9));
