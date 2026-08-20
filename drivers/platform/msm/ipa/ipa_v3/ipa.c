@@ -1243,6 +1243,63 @@ static int ipa3_send_pdn_config_msg(unsigned long usr_param)
 	return 0;
 }
 
+static void ipa3_dscpremark_msg_free_cb(void *buff, u32 len, u32 type)
+{
+	if (!buff) {
+		IPAERR("Null buffer\n");
+		return;
+	}
+
+	kfree(buff);
+}
+
+static int ipa3_send_dscpremark_msg(unsigned long usr_param)
+{
+	int retval;
+	struct ipa_ioc_dscpremark_config *dscpremark_info;
+	struct ipa_msg_meta msg_meta;
+	void *buff;
+
+	memset(&msg_meta, 0, sizeof(msg_meta));
+
+	dscpremark_info = kzalloc(sizeof(struct ipa_ioc_dscpremark_config),
+		GFP_KERNEL);
+	if (!dscpremark_info)
+		return -ENOMEM;
+
+	if (copy_from_user((u8 *)dscpremark_info, (void __user *)usr_param,
+		sizeof(struct ipa_ioc_dscpremark_config))) {
+		kfree(dscpremark_info);
+		return -EFAULT;
+	}
+
+	msg_meta.msg_len = sizeof(struct ipa_ioc_dscpremark_config);
+	buff = dscpremark_info;
+
+	msg_meta.msg_type = dscpremark_info->evt_type;
+	if (dscpremark_info->evt_type != IPA_DSCPREMARK_CONFIG_EVENT) {
+		IPAERR_RL("invalid evt_type =%d", dscpremark_info->evt_type);
+		kfree(dscpremark_info);
+		return -EINVAL;
+	}
+
+	IPADBG("type %d, enable:%d\n", msg_meta.msg_type,
+		dscpremark_info->enable);
+
+	retval = ipa_send_msg(&msg_meta, buff,
+		ipa3_dscpremark_msg_free_cb);
+	if (retval) {
+		IPAERR("ipa_send_msg failed: %d, msg_type %d\n",
+			retval,
+			msg_meta.msg_type);
+		kfree(buff);
+		return retval;
+	}
+	IPADBG("exit\n");
+
+	return 0;
+}
+
 static int ipa3_send_vlan_l2tp_msg(unsigned long usr_param, uint8_t msg_type)
 {
 	int retval;
@@ -4972,6 +5029,13 @@ static long ipa3_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		retval = ipa3_send_qos_param_msg(arg);
 		break;
 
+	case IPA_IOC_DSCPREMARK_CONFIG:
+		if (ipa3_send_dscpremark_msg(arg)) {
+			retval = -EFAULT;
+			break;
+		}
+		break;
+
 	case IPA_IOC_GET_QOS_PARAMS:
 		IPADBG("Got IPA_IOC_GET_QOS_PARAMS\n");
 		retval = ipa3_get_qos_param_list((struct ipa_ioc_get_qos_config *)arg);
@@ -8497,6 +8561,11 @@ long compat_ipa3_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			if(_IOC_DIR(cmd) != _IOC_DIR(IPA_IOC_ADD_PPPOE_MAPPING))
 				return -EPERM;
 			cmd = IPA_IOC_ADD_PPPOE_MAPPING;
+			break;
+		case IPA_IOCTL_DSCPREMARK_CONFIG:
+			if (_IOC_DIR(cmd) != _IOC_DIR(IPA_IOC_DSCPREMARK_CONFIG))
+				return -EPERM;
+			cmd = IPA_IOC_DSCPREMARK_CONFIG;
 			break;
 
 	default:

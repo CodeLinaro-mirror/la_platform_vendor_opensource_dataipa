@@ -169,6 +169,7 @@
 #define IPA_IOCTL_GET_QOS_PARAMS                107
 #define IPA_IOCTL_SET_IPTYPE_MTU                108
 #define IPA_IOCTL_ADD_PPPOE_MAPPING             109
+#define IPA_IOCTL_DSCPREMARK_CONFIG             110
 
 /**
  * max size of the header to be inserted
@@ -1124,7 +1125,13 @@ enum ipa_pppoe_event {
 #define IPA_PPPOE_EVENT_MAX IPA_PPPOE_EVENT_MAX
 };
 
-#define IPA_EVENT_MAX_NUM (IPA_PPPOE_EVENT_MAX)
+enum ipa_dscpremark_evt {
+	IPA_DSCPREMARK_CONFIG_EVENT = IPA_PPPOE_EVENT_MAX,
+	IPA_DSCPREMARK_EVENT_MAX
+#define IPA_DSCPREMARK_EVENT_MAX IPA_DSCPREMARK_EVENT_MAX
+};
+
+#define IPA_EVENT_MAX_NUM (IPA_DSCPREMARK_EVENT_MAX)
 #define IPA_EVENT_MAX ((int)IPA_EVENT_MAX_NUM)
 
 /**
@@ -3694,6 +3701,20 @@ struct ipa_ioc_pdn_config {
 };
 
 /**
+ * struct ipa_ioc_dscpremark_config - enable/disable BE uplink DSCP remark
+ * @evt_type: event type carried up to IPACM (IPA_DSCPREMARK_CONFIG_EVENT).
+ * @enable: 1 = install BE uplink route rules that remark DSCP to 0,
+ *          0 = remove them and restore default behavior.
+ *
+ * Controls the QoS-independent feature that always remarks uplink Best-Effort
+ * traffic to DSCP 0. Operates outside the QoS framework (ipacm_qos_enable).
+ */
+struct ipa_ioc_dscpremark_config {
+	enum ipa_dscpremark_evt evt_type;
+	__u8 enable;
+};
+
+/**
  * struct ipa_ioc_mac_client_list_type- mac addr exception list
  * @mac_addr: an array to hold clients mac addrs
  * @num_of_clients: holds num of clients to blacklist or whitelist
@@ -4324,6 +4345,10 @@ struct ipa_drop_stats {
 #define IPA_IOC_SET_IPTYPE_MTU _IOWR(IPA_IOC_MAGIC, \
 				IPA_IOCTL_SET_IPTYPE_MTU, \
 				struct ipa_mtu_info)
+
+#define IPA_IOC_DSCPREMARK_CONFIG _IOWR(IPA_IOC_MAGIC, \
+				IPA_IOCTL_DSCPREMARK_CONFIG, \
+				struct ipa_ioc_dscpremark_config)
 
 /*
  * unique magic number of the Tethering bridge ioctls
