@@ -764,8 +764,8 @@ static int wlan_msg_process(struct ipa_msg_meta *meta, void *buff)
 					meta->msg_type);
 		}
 
-		if(meta->msg_type == WLAN_AP_CONNECT ||
-			meta->msg_type == WLAN_STA_CONNECT) {
+		if ((meta->msg_type == WLAN_AP_CONNECT ||
+			meta->msg_type == WLAN_STA_CONNECT) && rc_ctx) {
 			mutex_lock(&rc_ctx->rc_lock);
 			list_for_each_entry(wlan_intf, &ipa_rc_wlan_info.head, link) {
 				if(strcmp(wlan_intf->name, event_cur_con->name) == 0) {
