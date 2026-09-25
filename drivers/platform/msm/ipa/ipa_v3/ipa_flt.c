@@ -1369,7 +1369,7 @@ static int __ipa_mdfy_flt_rule(struct ipa_flt_rule_mdfy_i *frule,
 	if (__ipa_validate_flt_rule(&frule->rule, &rt_tbl, ip))
 		goto error;
 
-	if (entry->rt_tbl)
+	if (entry->rt_tbl && !ipa3_check_idr_if_freed(entry->rt_tbl))
 		entry->rt_tbl->ref_cnt--;
 
 	entry->rule = frule->rule;
