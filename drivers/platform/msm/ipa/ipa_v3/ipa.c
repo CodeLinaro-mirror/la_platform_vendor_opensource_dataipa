@@ -11289,6 +11289,8 @@ ssize_t ipa3_update_config(const char *buff)
 		}
 		/* Check Vlan configuration */
 		if (strnstr(dbg_buff, "vlan", strlen(dbg_buff))) {
+			memset(ipa3_ctx->vlan_mode_iface, 0,
+				sizeof(ipa3_ctx->vlan_mode_iface));
 			if (strnstr(dbg_buff, STR_ETH_IFACE, strlen(dbg_buff)))
 				ipa3_ctx->vlan_mode_iface[IPA_VLAN_IF_EMAC] =
 				true;
