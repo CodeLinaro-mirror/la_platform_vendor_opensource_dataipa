@@ -42,6 +42,7 @@
 #define WAN_IOCTL_NOTIFY_DUAL_BACKHAUL_INFO  23
 #define WAN_IOCTL_SET_LAN_CLIENT_INFO_V2     24
 #define WAN_IOCTL_CLEAR_LAN_CLIENT_INFO_V2   25
+#define WAN_IOCTL_QUERY_PER_CLIENT_STATS_V2  26
 
 /* User space may not have this defined. */
 #ifndef IFNAMSIZ
@@ -241,6 +242,25 @@ struct wan_ioctl_query_per_client_stats {
 		client_info[IPA_MAX_NUM_HW_PATH_CLIENTS];
 };
 
+struct wan_ioctl_query_per_client_stats_v2 {
+	/* Device type of the client. */
+	enum ipacm_per_client_device_type device_type;
+	/* Indicate whether to reset the stats (use 1) or not */
+	uint8_t reset_stats;
+	/* Indicates whether client is disconnected. */
+	uint8_t disconnect_clnt;
+	/* Number of clients. */
+	uint8_t num_clients;
+	/* Indicates whether to query WAN or LAN-to-LAN stats. */
+	uint8_t stats_type;
+	/* WAN client information. */
+	struct wan_ioctl_per_client_info
+		client_info[IPA_MAX_NUM_HW_PATH_CLIENTS_V2];
+	/* LAN-to-LAN client information. */
+	struct wan_ioctl_per_client_info
+		lan2lan_client_info[IPA_MAX_NUM_HW_PATH_CLIENTS_V2];
+};
+
 #define WAN_IOC_ADD_FLT_RULE _IOWR(WAN_IOC_MAGIC, \
 		WAN_IOCTL_ADD_FLT_RULE, \
 		struct ipa_install_fltr_rule_req_msg_v01 *)
@@ -304,6 +324,10 @@ struct wan_ioctl_query_per_client_stats {
 #define WAN_IOC_QUERY_PER_CLIENT_STATS _IOWR(WAN_IOC_MAGIC, \
 		WAN_IOCTL_QUERY_PER_CLIENT_STATS, \
 		struct wan_ioctl_query_per_client_stats *)
+
+#define WAN_IOC_QUERY_PER_CLIENT_STATS_V2 _IOWR(WAN_IOC_MAGIC, \
+		WAN_IOCTL_QUERY_PER_CLIENT_STATS_V2, \
+		struct wan_ioctl_query_per_client_stats_v2 *)
 
 #define WAN_IOC_SET_LAN_CLIENT_INFO _IOWR(WAN_IOC_MAGIC, \
 			WAN_IOCTL_SET_LAN_CLIENT_INFO, \
