@@ -1459,10 +1459,10 @@ static int _smWalkTbl(
 	ipa_nati_trigger trigger,
 	arb_t*           arb_data_ptr )
 {
-	arb_t** args = &arb_data_ptr;
+	arb_t** args = (arb_t**)arb_data_ptr;
 
-	uint32_t          tbl_hdl = *((uint32_t*)          args[0]);
-	WhichTbl2Use      which   = *((WhichTbl2Use*)      args[1]);
+	uint32_t          tbl_hdl = (uint32_t)          args[0];
+	WhichTbl2Use      which   = (WhichTbl2Use)      args[1];
 	ipa_table_walk_cb walk_cb = (ipa_table_walk_cb) args[2];
 	arb_t*            wadp    = (arb_t*)            args[3];
 
@@ -1559,9 +1559,9 @@ static int _smStatTbl(
 	ipa_nati_trigger trigger,
 	arb_t*           arb_data_ptr )
 {
-	arb_t** args = &arb_data_ptr;
+	arb_t** args = (arb_t**)arb_data_ptr;
 
-	uint32_t            tbl_hdl       = *((uint32_t*)            args[0]);
+	uint32_t            tbl_hdl       = (uint32_t) args[0];
 	ipa_nati_tbl_stats* nat_stats_ptr = (ipa_nati_tbl_stats*) args[1];
 	ipa_nati_tbl_stats* idx_stats_ptr = (ipa_nati_tbl_stats*) args[2];
 
@@ -2897,7 +2897,10 @@ int ipa_nati_statemach(
 	ret = _state_mach_tbl[nati_obj_ptr->curr_state][trigger].sm_cb(
 		nati_obj_ptr, trigger, arb_data_ptr);
 
-	IPADBG("arb_t(%lx) arb_t(%lx) arb_t(%lx), ret %d\n", arb_data_ptr[0], arb_data_ptr[1], arb_data_ptr[2], ret);
+	if (arb_data_ptr)
+		IPADBG("arb_t(%lx) arb_t(%lx) arb_t(%lx), ret %d\n", arb_data_ptr[0], arb_data_ptr[1], arb_data_ptr[2], ret);
+	else
+		IPADBG("arb_t(NULL), ret %d\n", ret);
 
 	if ( vote )
 	{
