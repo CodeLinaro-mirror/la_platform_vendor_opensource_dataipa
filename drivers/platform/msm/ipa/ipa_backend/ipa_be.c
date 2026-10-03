@@ -114,6 +114,18 @@ struct ipa_be_qos_retime_entry {
 static LIST_HEAD(ipa_be_qos_retime_list);
 static DEFINE_MUTEX(ipa_be_qos_retime_lock);
 
+/* Interface to count for BE-pipe HOLB retime, given the pipe a QoS rule was
+ * actually installed on. Empty for a WLAN pipe: WLAN's own pipe never needs
+ * retiming (single untagged pipe per IP type), matching the pre-existing
+ * behaviour of an empty dev_name. */
+static const char *ipa_be_qos_retime_iface(
+	const struct ipa_ioc_query_intf_tx_props *tx_prop, int tx_index)
+{
+	if (IPA_CLIENT_IS_WLAN_CONS(tx_prop->tx[tx_index].dst_pipe))
+		return "";
+	return tx_prop->name;
+}
+
 /**
  * ipa_be_qos_retime_on_rule_add() - note a QoS HW rule installed on
  * @dev_name; tightens its BE pipe HOLB on the 0 -> 1 transition.
@@ -1299,6 +1311,9 @@ static void ipa_qos_rule_installed_evt_free(void *buff, u32 len, u32 type)
  * @flow_ip_v4:  LAN client IPv4 address in network byte order (0 for IPv6)
  * @flow_ip_v6:  LAN client IPv6 address (4 x __be32, network byte order),
  *               or NULL for IPv4 connections
+ * @client_port: host-order L4 port on the LAN-client side of this flow
+ * @peer_port:   host-order L4 port on the WAN-peer side of this flow
+ * @protocol:    IP protocol number of this flow
  *
  * Locking: acquires msg_qos_param_lock to snapshot the QoS config list,
  * then releases it before calling ipa_be_install_qos_route_rule() — which
@@ -1315,12 +1330,70 @@ static void ipa_qos_rule_installed_evt_free(void *buff, u32 len, u32 type)
  * For IP-keyed rules (dst_mac == 0, dst_ip set) that were skipped at ADD time
  * because the client was not yet active, installation is retried here using
  * the connection's flow IP.
+ *
+ * Catch-all rules (no dst_mac, no dst_ip) are FLOW-GATED: a rule is installed
+ * only for the client whose flow actually matches the filter's L4 criteria,
+ * rather than fanning out to every active client on the interface. The trigger
+ * is one-way — a rule is never removed when a flow ends, only when the client
+ * departs or the filter is deleted — so it is safe to fire on every matching
+ * flow provided the install is idempotent per (filter, client), which
+ * ipa_be_qos_has_rule_for_client() enforces.
  */
+static bool ipa_be_qos_has_rule_for_client(
+	const struct ipa3_qos_config_node *node,
+	const uint32_t *client_addr, uint8_t ip_type);
+
+/**
+ * struct qos_del_entry - snapshot of a QoS rule to be deleted outside
+ *                        msg_qos_param_lock.
+ *
+ * Collect rule/proc_ctx handles under the lock, zero them in the cache, then
+ * perform the actual HW deletions after releasing the lock to avoid potential
+ * lock ordering issues with ipa_delete_route_rule() and
+ * __ipa3_release_hdr_proc_ctx().
+ */
+#define MAX_QOS_DEL_BATCH 32
+struct qos_del_entry {
+	uint32_t rule_hdl;
+	uint32_t proc_ctx_hdl;
+	uint32_t ip_type;
+	char iface[IPA_RESOURCE_NAME_MAX];
+};
+
+/* Delete one QoS HW rule and drop what it holds: its proc_ctx ref and its
+ * interface's BE-pipe HOLB retime count. */
+static void ipa_be_qos_delete_hw_rule(const struct qos_del_entry *e)
+{
+	ipa_delete_route_rule(false, e->rule_hdl, (enum ipa_ip_type)e->ip_type);
+	if (e->proc_ctx_hdl)
+		__ipa3_release_hdr_proc_ctx(e->proc_ctx_hdl);
+	ipa_be_qos_retime_on_rule_del(e->iface);
+}
+
+/* Remove HW rules that never got attached to a cache node. */
+void ipa_be_qos_discard_rules(const struct ipa3_qos_hw_rule *rules, uint16_t n)
+{
+	uint16_t i;
+
+	for (i = 0; i < n; i++) {
+		struct qos_del_entry e = {
+			.rule_hdl	= rules[i].rule_hdl,
+			.proc_ctx_hdl	= rules[i].proc_ctx_hdl,
+			.ip_type	= rules[i].ip_type,
+		};
+
+		strscpy(e.iface, rules[i].iface, sizeof(e.iface));
+		ipa_be_qos_delete_hw_rule(&e);
+	}
+}
+
 static void ipa_be_check_and_install_qos_for_new_rule(
 	uint8_t *flow_mac, int flow_vlan,
 	uint8_t *return_mac, int return_vlan,
 	__be32 flow_ip_v4,
-	const __be32 *flow_ip_v6)
+	const __be32 *flow_ip_v6,
+	uint16_t client_port, uint16_t peer_port,
+	uint8_t protocol)
 {
 	struct ipa3_qos_config_node *qos_node;
 	struct ipa_ioc_qos_config *qos_cfg;
@@ -1329,6 +1402,14 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 	LIST_HEAD(install_list);
 	int qos_vlan;
 	bool flow_match, return_match;
+	/*
+	 * The LAN client's address in the same layout and byte order that
+	 * ipa_clientdb_mapping_instance.address uses (taken verbatim from the
+	 * flow message), so it can be memcmp'd against clientdb entries and
+	 * against rules[].client_addr recorded at install time.
+	 */
+	uint32_t client_addr[4] = {0};
+	bool have_client_addr = false;
 
 	/*
 	 * Carry both a config copy (for install outside the lock) and a
@@ -1337,8 +1418,17 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 	 */
 	struct qos_install_task {
 		struct list_head list;
-		struct ipa3_qos_config_node *orig_node;
+		/* Stable id, not a node pointer: the lock is dropped for the
+		 * install, so the node may be freed by a concurrent DELETE. */
+		uint32_t qos_id;
 		struct ipa_ioc_qos_config config;
+		struct ipa3_qos_hw_rule *rules;
+		uint16_t num_rules;
+		bool orphaned;
+		/* Restrict the install to client_addr (flow-gated catch-all).
+		 * MAC- and IP-keyed entries leave this false: their install
+		 * paths already target exactly one client. */
+		bool flow_gated;
 	} *task, *tmp_task;
 	struct qos_install_task **task_pool = NULL;
 	int task_pool_cap = 0, task_pool_idx = 0, pi;
@@ -1360,8 +1450,28 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 	if (!ipa3_ctx->num_qos_configs)
 		return;
 
+	/*
+	 * Identify the LAN client this flow belongs to. flow_ip_v4 /
+	 * flow_ip_v6 are already direction-normalised by the caller (the
+	 * client's own address, not the WAN peer's), so they are stored
+	 * verbatim — clientdb holds these in the same byte order.
+	 */
+	if (flow_ip_v6) {
+		int k;
+
+		for (k = 0; k < 4; k++)
+			client_addr[k] = flow_ip_v6[k];
+		have_client_addr = client_addr[0] || client_addr[1] ||
+				   client_addr[2] || client_addr[3];
+	} else if (flow_ip_v4) {
+		client_addr[0] = flow_ip_v4;
+		have_client_addr = true;
+	}
+
 	IPA_BE_DBG("QoS check: new client flow_mac=%pM (vlan=%d) return_mac=%pM (vlan=%d)\n",
 		   flow_mac, flow_vlan, return_mac, return_vlan);
+	IPA_BE_DBG("QoS check: flow tuple client_port=%u peer_port=%u proto=%u\n",
+		   client_port, peer_port, protocol);
 
 	/* Pre-allocate a fixed-size task pool with GFP_KERNEL before taking
 	 * the lock to avoid GFP_ATOMIC under mutex. QOS_TASK_POOL_SIZE covers
@@ -1384,6 +1494,7 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry(qos_node, &ipa3_ctx->qos_config_list, list) {
 		bool should_install = false;
+		bool flow_gated = false;
 
 		qos_cfg = &qos_node->config;
 		flow_match = false;
@@ -1427,9 +1538,29 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 			} else if (qos_cfg->vlan_count) {
 				continue;
 			} else {
-				/* Catch-all: reinstall if not already active. */
-				if (!qos_cfg->qos_rule_hdl)
-					should_install = true;
+				/*
+				 * Catch-all filter (no dst_mac, no dst_ip, no
+				 * VLAN). Install only for the client whose flow
+				 * matches the filter's ip_type and L4 criteria,
+				 * and only if that client doesn't already have
+				 * a rule for this filter.
+				 */
+				if (!have_client_addr)
+					continue;
+				if (qos_cfg->ip_type !=
+				    (flow_ip_v6 ? IPA_IP_v6 : IPA_IP_v4))
+					continue;
+				if (!ipa_be_qos_tuple_matches(qos_cfg,
+							      client_port,
+							      peer_port,
+							      protocol))
+					continue;
+				if (ipa_be_qos_has_rule_for_client(qos_node,
+								   client_addr,
+								   qos_cfg->ip_type))
+					continue;
+				should_install = true;
+				flow_gated = true;
 			}
 		} else {
 			/*
@@ -1467,8 +1598,8 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 				should_install = true;
 		}
 
-		IPA_BE_DBG("QoS check: flow_match=%d return_match=%d should_install=%d\n",
-			   flow_match, return_match, should_install);
+		IPA_BE_DBG("QoS check: flow_match=%d return_match=%d should_install=%d flow_gated=%d\n",
+			   flow_match, return_match, should_install, flow_gated);
 
 		if (should_install) {
 			if (task_pool_idx < task_pool_cap) {
@@ -1479,8 +1610,14 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 				task = kzalloc(sizeof(*task), GFP_ATOMIC);
 			}
 			if (task) {
-				task->orig_node = qos_node;
+				task->qos_id = qos_node->qos_id;
+				task->orphaned = false;
 				task->config = *qos_cfg;
+				/* The copy carries the node's existing primary handle;
+				 * clear it so only this install's handles are seen. */
+				task->config.qos_rule_hdl = 0;
+				task->config.proc_ctx_hdl = 0;
+				task->flow_gated = flow_gated;
 				list_add_tail(&task->list, &install_list);
 			} else {
 				IPA_BE_ERR("Failed to alloc install task, skipping QoS config\n");
@@ -1489,20 +1626,123 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
-	/* Install rules outside any lock. */
+	/*
+	 * Install rules outside any lock. The idempotence check above ran
+	 * under msg_qos_param_lock, which is dropped for the install, so two
+	 * concurrent flows for the same client/filter could both pass it and
+	 * install duplicate rules — benign, since both are valid, both get
+	 * recorded in rules[], and both are reclaimed on client departure or
+	 * filter delete.
+	 */
 	list_for_each_entry(task, &install_list, list)
-		ipa_be_install_qos_route_rule(&task->config);
+		ipa_be_install_qos_route_rule(&task->config, &task->rules,
+					      &task->num_rules,
+					      task->flow_gated ? &client_addr
+							       : NULL,
+					      task->flow_gated ? 1 : 0);
 
 	/* Single writeback pass — one lock acquisition avoids any risk of
-	 * acquiring msg_qos_param_lock while ipa_client_db_lock is held. */
+	 * acquiring msg_qos_param_lock while ipa_client_db_lock is held.
+	 * The node is re-found by qos_id rather than kept as a pointer: the
+	 * lock was dropped for the install, so a concurrent DELETE may have
+	 * freed it in the meantime. */
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry(task, &install_list, list) {
-		if (task->config.qos_rule_hdl) {
-			task->orig_node->config.qos_rule_hdl = task->config.qos_rule_hdl;
-			task->orig_node->config.proc_ctx_hdl = task->config.proc_ctx_hdl;
+		struct ipa3_qos_config_node *node = NULL, *iter;
+
+		if (!task->config.qos_rule_hdl)
+			continue;
+
+		list_for_each_entry(iter, &ipa3_ctx->qos_config_list, list) {
+			if (iter->qos_id == task->qos_id) {
+				node = iter;
+				break;
+			}
 		}
+		if (!node) {
+			/* Filter deleted mid-install: nothing owns these rules
+			 * now, so undo them once the lock is dropped. */
+			task->orphaned = true;
+			continue;
+		}
+
+		if (!task->num_rules) {
+			/* Degraded install: the handle has no rules[] record, so
+			 * it is only reclaimable while it is the mirror. */
+			if (node->num_rules || node->config.qos_rule_hdl) {
+				task->orphaned = true;
+				continue;
+			}
+			node->config.qos_rule_hdl = task->config.qos_rule_hdl;
+			node->config.proc_ctx_hdl = task->config.proc_ctx_hdl;
+			continue;
+		}
+
+		/* Merge, don't replace: the flow-gated catch-all installs one
+		 * client at a time, so the node may already hold rules for other
+		 * clients and overwriting would orphan their HW rules. */
+		{
+			uint16_t total = node->num_rules + task->num_rules;
+			struct ipa3_qos_hw_rule *merged;
+
+			merged = krealloc(node->rules, total * sizeof(*merged),
+					  GFP_ATOMIC);
+			if (!merged) {
+				/* Untrackable, so roll them back below; the client
+				 * retries on its next matching flow. */
+				IPA_BE_ERR("No memory to merge %u QoS rule(s) for qos_id %u; rolling back\n",
+					   task->num_rules, task->qos_id);
+				task->orphaned = true;
+				continue;
+			}
+			memcpy(merged + node->num_rules, task->rules,
+			       task->num_rules * sizeof(*merged));
+			node->rules = merged;
+			node->num_rules = total;
+			kfree(task->rules);
+			task->rules = NULL;
+			task->num_rules = 0;
+		}
+		/* config mirrors rules[0] (mirror_primary() is defined below). */
+		node->config.qos_rule_hdl = node->rules[0].rule_hdl;
+		node->config.proc_ctx_hdl = node->rules[0].proc_ctx_hdl;
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	/* Remove rules whose filter disappeared during the install. Done
+	 * outside the lock, like every other HW delete in this file. */
+	list_for_each_entry(task, &install_list, list) {
+		uint16_t ri;
+
+		if (!task->orphaned)
+			continue;
+
+		IPA_BE_ERR("QoS filter qos_id %u deleted during deferred install; removing orphaned rule(s)\n",
+			   task->qos_id);
+		for (ri = 0; ri < task->num_rules; ri++) {
+			struct qos_del_entry e = {
+				.rule_hdl	= task->rules[ri].rule_hdl,
+				.proc_ctx_hdl	= task->rules[ri].proc_ctx_hdl,
+				.ip_type	= task->rules[ri].ip_type,
+			};
+			strscpy(e.iface, task->rules[ri].iface, sizeof(e.iface));
+			ipa_be_qos_delete_hw_rule(&e);
+		}
+		if (!task->num_rules) {
+			/* Degraded install (rules[] alloc failed): the mirror is
+			 * the only record, and it carries no interface of its
+			 * own. dev_name is the best information left; the retime
+			 * count can only be off by one in this rare double
+			 * failure (alloc failure racing a concurrent DELETE). */
+			struct qos_del_entry e = {
+				.rule_hdl	= task->config.qos_rule_hdl,
+				.proc_ctx_hdl	= task->config.proc_ctx_hdl,
+				.ip_type	= task->config.ip_type,
+			};
+			strscpy(e.iface, task->config.dev_name, sizeof(e.iface));
+			ipa_be_qos_delete_hw_rule(&e);
+		}
+	}
 
 	/* Notify userspace HAL of each successfully-installed deferred rule.
 	 * The HAL tracks per-handle state under qos_id; on receipt of this
@@ -1514,13 +1754,15 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 
 		if (!task->config.qos_rule_hdl)
 			continue;
-		if (!task->orig_node->qos_id)
+		if (task->orphaned)
+			continue;
+		if (!task->qos_id)
 			continue;
 
 		evt = kzalloc(sizeof(*evt), GFP_KERNEL);
 		if (!evt)
 			continue;
-		evt->qos_id        = task->orig_node->qos_id;
+		evt->qos_id        = task->qos_id;
 		evt->qos_rule_hdl  = task->config.qos_rule_hdl;
 		evt->traffic_class = task->config.traffic_class;
 		meta.msg_type = IPA_QOS_RULE_INSTALLED_EVENT;
@@ -1533,6 +1775,8 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 
 	list_for_each_entry_safe(task, tmp_task, &install_list, list) {
 		list_del(&task->list);
+		/* Non-NULL only if the writeback above did not claim it. */
+		kfree(task->rules);
 		kfree(task);
 	}
 	/* Free unused pre-allocated tasks */
@@ -1541,21 +1785,215 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 	kfree(task_pool);
 }
 
-/**
- * struct qos_del_entry - snapshot of a QoS rule to be deleted outside
- *                        msg_qos_param_lock.
- *
- * Collect rule/proc_ctx handles under the lock, zero them in the cache, then
- * perform the actual HW deletions after releasing the lock to avoid potential
- * lock ordering issues with ipa_delete_route_rule() and
- * __ipa3_release_hdr_proc_ctx().
+/* config.qos_rule_hdl / proc_ctx_hdl mirror rules[0] so existing
+ * "is this filter installed?" tests keep working. Call after every change to
+ * rules[]. Caller holds msg_qos_param_lock. */
+static void ipa_be_qos_mirror_primary(struct ipa3_qos_config_node *node)
+{
+	if (node->num_rules) {
+		node->config.qos_rule_hdl = node->rules[0].rule_hdl;
+		node->config.proc_ctx_hdl = node->rules[0].proc_ctx_hdl;
+	} else {
+		node->config.qos_rule_hdl = 0;
+		node->config.proc_ctx_hdl = 0;
+	}
+}
+
+/* Is @addr one of the @n addresses in @set? Addresses are compared raw, in
+ * whatever byte order the caller uses throughout — clientdb stores the value
+ * verbatim from the flow message, and every producer of a client address here
+ * (the flow trigger, the NAT/CT scan) normalises to that same order. */
+static bool ipa_be_qos_addr_in_set(const uint32_t *addr,
+				   const uint32_t (*set)[4], int n)
+{
+	int i;
+
+	if (!addr || !set)
+		return false;
+
+	for (i = 0; i < n; i++) {
+		if (!memcmp(addr, set[i], sizeof(ip_addr_t)))
+			return true;
+	}
+	return false;
+}
+
+/* True if @node already has a HW rule installed for @client_addr.
+ * Needed because the flow-gated trigger never uninstalls on flow end, so
+ * without this check a client with N matching flows would get N rules.
+ * A degraded node (no rules[], only the mirror handle) has no client
+ * identity, so it's reported as already-installed rather than risk a dup.
+ * Caller holds msg_qos_param_lock.
  */
-#define MAX_QOS_DEL_BATCH 32
-struct qos_del_entry {
-	uint32_t rule_hdl;
-	uint32_t proc_ctx_hdl;
-	uint32_t ip_type;
-};
+static bool ipa_be_qos_has_rule_for_client(
+	const struct ipa3_qos_config_node *node,
+	const uint32_t *client_addr, uint8_t ip_type)
+{
+	uint16_t i;
+
+	if (!node || !client_addr)
+		return false;
+
+	/* Degraded path: a handle exists but with no recorded client. */
+	if (!node->num_rules)
+		return node->config.qos_rule_hdl != 0;
+
+	for (i = 0; i < node->num_rules; i++) {
+		if (node->rules[i].ip_type != ip_type)
+			continue;
+		if (!memcmp(node->rules[i].client_addr, client_addr,
+			    sizeof(node->rules[i].client_addr)))
+			return true;
+	}
+	return false;
+}
+
+/* Does a QoS filter's L4 criteria match the tuple of one flow?
+ * @qos_cfg:     the cached filter
+ * @client_port: host-order L4 port on the LAN-client side of the flow
+ * @peer_port:   host-order L4 port on the WAN-peer side of the flow
+ * @protocol:    IP protocol number of the flow
+ *
+ * Unset filter fields are wildcards. Ports are ranges (*_end == 0 means a
+ * single port). A QoS route rule is downlink with dst_addr == client, so
+ * dst_port is the client side and src_port is the peer side — pass
+ * client_port/peer_port from the same direction-normalised source as the
+ * client IP, not tuple.flow_* directly, or the filter silently never matches.
+ *
+ * Shared with the ADD-time NAT/CT scan in ipa_be_nat_mgmt.c so that a filter
+ * added while flows are live selects exactly the same flows the per-flow
+ * trigger would have selected as those flows appeared.
+ */
+bool ipa_be_qos_tuple_matches(const struct ipa_ioc_qos_config *qos_cfg,
+			      uint16_t client_port, uint16_t peer_port,
+			      uint8_t protocol)
+{
+	uint16_t start, end;
+
+	if (!qos_cfg)
+		return false;
+
+	if (qos_cfg->protocol && qos_cfg->protocol != protocol)
+		return false;
+
+	/* dst_* is the client side of the downlink rule. */
+	if (qos_cfg->dst_port_start) {
+		start = qos_cfg->dst_port_start;
+		end = qos_cfg->dst_port_end ? qos_cfg->dst_port_end : start;
+		if (client_port < start || client_port > end)
+			return false;
+	}
+
+	/* src_* is the WAN peer side. */
+	if (qos_cfg->src_port_start) {
+		start = qos_cfg->src_port_start;
+		end = qos_cfg->src_port_end ? qos_cfg->src_port_end : start;
+		if (peer_port < start || peer_port > end)
+			return false;
+	}
+
+	return true;
+}
+
+/* Move all of a node's rule handles into the delete batch. If the batch fills
+ * first, the untaken tail stays on the node for a later pass rather than
+ * leaking. Caller holds msg_qos_param_lock; the batch is drained after. */
+static int ipa_be_qos_take_all_rules(struct ipa3_qos_config_node *node,
+				     struct qos_del_entry *entries,
+				     int n, int max)
+{
+	uint16_t taken = 0;
+
+	/* Degraded path: rules[] could not be allocated at install time, so the
+	 * mirror is the only record of the first rule. Take it directly. */
+	if (!node->num_rules) {
+		if (node->config.qos_rule_hdl && n < max) {
+			entries[n].rule_hdl	= node->config.qos_rule_hdl;
+			entries[n].proc_ctx_hdl	= node->config.proc_ctx_hdl;
+			entries[n].ip_type	= node->config.ip_type;
+			/* The node kept no resolved interface; dev_name is the
+			 * best information left, as in the orphan rollback. */
+			strscpy(entries[n].iface, node->config.dev_name,
+				sizeof(entries[n].iface));
+			n++;
+			node->config.qos_rule_hdl = 0;
+			node->config.proc_ctx_hdl = 0;
+		}
+		return n;
+	}
+
+	while (taken < node->num_rules && n < max) {
+		entries[n].rule_hdl	= node->rules[taken].rule_hdl;
+		entries[n].proc_ctx_hdl	= node->rules[taken].proc_ctx_hdl;
+		entries[n].ip_type	= node->rules[taken].ip_type;
+		strscpy(entries[n].iface, node->rules[taken].iface,
+			sizeof(entries[n].iface));
+		n++;
+		taken++;
+	}
+
+	if (taken == node->num_rules) {
+		kfree(node->rules);
+		node->rules = NULL;
+		node->num_rules = 0;
+	} else {
+		node->num_rules -= taken;
+		memmove(node->rules, node->rules + taken,
+			node->num_rules * sizeof(*node->rules));
+		IPA_BE_ERR("QoS delete batch full; %u rules deferred to next pass\n",
+			   node->num_rules);
+	}
+	ipa_be_qos_mirror_primary(node);
+	return n;
+}
+
+/* Move only the rules installed for @client_addr into the delete batch, keeping
+ * this filter's other clients' rules. Rules that don't fit are kept for a later
+ * pass. A node with no rules[] is skipped: its mirrored handle has no client
+ * identity, so only the wholesale paths can reclaim it.
+ * Caller holds msg_qos_param_lock. */
+static int ipa_be_qos_take_rules_for_client(struct ipa3_qos_config_node *node,
+					    const uint32_t *client_addr,
+					    struct qos_del_entry *entries,
+					    int n, int max)
+{
+	uint16_t src, kept = 0;
+	bool deferred = false;
+
+	if (!node->num_rules)
+		return n;
+
+	for (src = 0; src < node->num_rules; src++) {
+		struct ipa3_qos_hw_rule *r = &node->rules[src];
+
+		if (memcmp(r->client_addr, client_addr,
+			   sizeof(r->client_addr))) {
+			node->rules[kept++] = *r;	/* not this client */
+			continue;
+		}
+		if (n >= max) {
+			node->rules[kept++] = *r;	/* no room; try later */
+			deferred = true;
+			continue;
+		}
+		entries[n].rule_hdl	= r->rule_hdl;
+		entries[n].proc_ctx_hdl	= r->proc_ctx_hdl;
+		entries[n].ip_type	= r->ip_type;
+		strscpy(entries[n].iface, r->iface, sizeof(entries[n].iface));
+		n++;
+	}
+
+	if (deferred)
+		IPA_BE_ERR("QoS delete batch full; some client rules deferred\n");
+
+	node->num_rules = kept;
+	if (!kept) {
+		kfree(node->rules);
+		node->rules = NULL;
+	}
+	ipa_be_qos_mirror_primary(node);
+	return n;
+}
 
 /**
  * for a departing LAN-to-WAN connection.
@@ -1602,27 +2040,15 @@ static void ipa_be_delete_qos_rules_for_connection(
 		if (memcmp(flow_mac, qos_cfg->dst_mac_addr, IPA_MAC_ADDR_SIZE) &&
 		    memcmp(return_mac, qos_cfg->dst_mac_addr, IPA_MAC_ADDR_SIZE))
 			continue;
-		if (n < MAX_QOS_DEL_BATCH) {
-			entries[n].rule_hdl = qos_cfg->qos_rule_hdl;
-			entries[n].proc_ctx_hdl = qos_cfg->proc_ctx_hdl;
-			entries[n].ip_type = qos_cfg->ip_type;
-			n++;
-			qos_cfg->qos_rule_hdl = 0;
-			qos_cfg->proc_ctx_hdl = 0;
-		} else {
-			IPA_BE_ERR("Too many QoS rules to delete, max %d\n",
-				   MAX_QOS_DEL_BATCH);
-		}
+		n = ipa_be_qos_take_all_rules(qos_node, entries, n,
+					      MAX_QOS_DEL_BATCH);
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	for (i = 0; i < n; i++) {
 		IPA_BE_DBG("Deleting QoS route rule hdl %u on connection teardown\n",
 			entries[i].rule_hdl);
-		ipa_delete_route_rule(false, entries[i].rule_hdl,
-				      (enum ipa_ip_type)entries[i].ip_type);
-		if (entries[i].proc_ctx_hdl)
-			__ipa3_release_hdr_proc_ctx(entries[i].proc_ctx_hdl);
+		ipa_be_qos_delete_hw_rule(&entries[i]);
 	}
 }
 
@@ -1660,26 +2086,15 @@ static void ipa_be_delete_ip_keyed_qos_rules_v4(__be32 flow_ip)
 			continue;
 		if (qos_cfg->dst_ip_addr != ntohl(flow_ip))
 			continue;
-		if (n < MAX_QOS_DEL_BATCH) {
-			entries[n].rule_hdl = qos_cfg->qos_rule_hdl;
-			entries[n].proc_ctx_hdl = qos_cfg->proc_ctx_hdl;
-			entries[n].ip_type = IPA_IP_v4;
-			n++;
-			qos_cfg->qos_rule_hdl = 0;
-			qos_cfg->proc_ctx_hdl = 0;
-		} else {
-			IPA_BE_ERR("Too many QoS rules to delete, max %d\n",
-				   MAX_QOS_DEL_BATCH);
-		}
+		n = ipa_be_qos_take_all_rules(qos_node, entries, n,
+					      MAX_QOS_DEL_BATCH);
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	for (i = 0; i < n; i++) {
 		IPA_BE_DBG("Deleting IP-keyed v4 QoS route rule hdl %u on teardown\n",
 			entries[i].rule_hdl);
-		ipa_delete_route_rule(false, entries[i].rule_hdl, IPA_IP_v4);
-		if (entries[i].proc_ctx_hdl)
-			__ipa3_release_hdr_proc_ctx(entries[i].proc_ctx_hdl);
+		ipa_be_qos_delete_hw_rule(&entries[i]);
 	}
 }
 
@@ -1729,26 +2144,15 @@ static void ipa_be_delete_ip_keyed_qos_rules_v6(const __be32 *flow_ip)
 		}
 		if (!flow_match)
 			continue;
-		if (n < MAX_QOS_DEL_BATCH) {
-			entries[n].rule_hdl = qos_cfg->qos_rule_hdl;
-			entries[n].proc_ctx_hdl = qos_cfg->proc_ctx_hdl;
-			entries[n].ip_type = IPA_IP_v6;
-			n++;
-			qos_cfg->qos_rule_hdl = 0;
-			qos_cfg->proc_ctx_hdl = 0;
-		} else {
-			IPA_BE_ERR("Too many QoS rules to delete, max %d\n",
-				   MAX_QOS_DEL_BATCH);
-		}
+		n = ipa_be_qos_take_all_rules(qos_node, entries, n,
+					      MAX_QOS_DEL_BATCH);
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	for (i = 0; i < n; i++) {
 		IPA_BE_DBG("Deleting IP-keyed v6 QoS route rule hdl %u on teardown\n",
 			entries[i].rule_hdl);
-		ipa_delete_route_rule(false, entries[i].rule_hdl, IPA_IP_v6);
-		if (entries[i].proc_ctx_hdl)
-			__ipa3_release_hdr_proc_ctx(entries[i].proc_ctx_hdl);
+		ipa_be_qos_delete_hw_rule(&entries[i]);
 	}
 }
 
@@ -1787,27 +2191,50 @@ static void ipa_be_delete_qos_catch_all_rules(void)
 			continue;
 		if (!qos_cfg->qos_rule_hdl)
 			continue;
-		if (n < MAX_QOS_DEL_BATCH) {
-			entries[n].rule_hdl = qos_cfg->qos_rule_hdl;
-			entries[n].proc_ctx_hdl = qos_cfg->proc_ctx_hdl;
-			entries[n].ip_type = qos_cfg->ip_type;
-			n++;
-			qos_cfg->qos_rule_hdl = 0;
-			qos_cfg->proc_ctx_hdl = 0;
-		} else {
-			IPA_BE_ERR("Too many QoS rules to delete, max %d\n",
-				   MAX_QOS_DEL_BATCH);
-		}
+		n = ipa_be_qos_take_all_rules(qos_node, entries, n,
+					      MAX_QOS_DEL_BATCH);
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	for (i = 0; i < n; i++) {
 		IPA_BE_DBG("Deleting catch-all QoS route rule hdl %u (no active clients)\n",
 			entries[i].rule_hdl);
-		ipa_delete_route_rule(false, entries[i].rule_hdl,
-				      (enum ipa_ip_type)entries[i].ip_type);
-		if (entries[i].proc_ctx_hdl)
-			__ipa3_release_hdr_proc_ctx(entries[i].proc_ctx_hdl);
+		ipa_be_qos_delete_hw_rule(&entries[i]);
+	}
+}
+
+/**
+ * ipa_be_delete_qos_rules_for_client - remove the QoS route rules owned by one
+ * departing client, leaving other clients' rules for the same filters in place.
+ * @client_addr: the departing client's address, same layout as ip_addr_t
+ *
+ * Must be called BEFORE the client's L2 header is released: the route rule holds
+ * a reference on it, and __ipa3_del_hdr() only frees at zero, so freeing the
+ * header first leaves it orphaned.
+ */
+static void ipa_be_delete_qos_rules_for_client(const uint32_t *client_addr)
+{
+	struct ipa3_qos_config_node *qos_node;
+	struct qos_del_entry entries[MAX_QOS_DEL_BATCH];
+	int n = 0, i;
+
+	if (!ipa3_ctx || !client_addr)
+		return;
+
+	if (!ipa3_ctx->num_qos_configs)
+		return;
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(qos_node, &ipa3_ctx->qos_config_list, list)
+		n = ipa_be_qos_take_rules_for_client(qos_node, client_addr,
+						     entries, n,
+						     MAX_QOS_DEL_BATCH);
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	for (i = 0; i < n; i++) {
+		IPA_BE_DBG("Deleting QoS route rule hdl %u for departing client\n",
+			   entries[i].rule_hdl);
+		ipa_be_qos_delete_hw_rule(&entries[i]);
 	}
 }
 
@@ -1823,12 +2250,42 @@ static void ipa_be_delete_qos_catch_all_rules(void)
  *
  * Return: 0 on success, negative errno on failure
  */
+/* Does @node match a DELETE request? Handle-based delete matches the stable
+ * qos_id assigned at ADD; field-based delete matches the full filter spec. */
+static bool ipa_be_qos_node_matches_delete(
+	const struct ipa3_qos_config_node *node,
+	const struct ipa_ioc_qos_config *q)
+{
+	if (q->qos_rule_hdl)
+		return node->qos_id == q->qos_rule_hdl;
+
+	return node->config.traffic_class == q->traffic_class &&
+	       node->config.flt_cat       == q->flt_cat &&
+	       node->config.ip_type       == q->ip_type &&
+	       node->config.src_ip_addr   == q->src_ip_addr &&
+	       node->config.dst_ip_addr   == q->dst_ip_addr &&
+	       node->config.src_port_start == q->src_port_start &&
+	       node->config.src_port_end   == q->src_port_end &&
+	       node->config.dst_port_start == q->dst_port_start &&
+	       node->config.dst_port_end   == q->dst_port_end &&
+	       node->config.protocol == q->protocol &&
+	       node->config.dscp     == q->dscp &&
+	       node->config.pcp      == q->pcp &&
+	       !memcmp(node->config.src_v6_ip_addr, q->src_v6_ip_addr,
+		       sizeof(q->src_v6_ip_addr)) &&
+	       !memcmp(node->config.dst_v6_ip_addr, q->dst_v6_ip_addr,
+		       sizeof(q->dst_v6_ip_addr)) &&
+	       !memcmp(node->config.dst_mac_addr, q->dst_mac_addr,
+		       sizeof(q->dst_mac_addr)) &&
+	       !memcmp(node->config.src_mac_addr, q->src_mac_addr,
+		       sizeof(q->src_mac_addr));
+}
+
 int ipa_be_delete_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 {
 	struct ipa3_qos_config_node *node;
-	uint32_t rule_hdl = 0, proc_ctx_hdl = 0;
-	enum ipa_ip_type ip_type = IPA_IP_v4;
-	char retime_dev[IPA_RESOURCE_NAME_MAX] = {0};
+	struct qos_del_entry entries[MAX_QOS_DEL_BATCH];
+	int n, i, total = 0;
 
 	if (!qos_param)
 		return -EINVAL;
@@ -1852,67 +2309,36 @@ int ipa_be_delete_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 			qos_param->src_mac_addr, qos_param->dst_mac_addr);
 	}
 
-	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
-	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
-		/*
-		 * Handle-based delete: if qos_rule_hdl is set, treat it as a
-		 * qos_id and match the stable unique ID assigned at ADD time.
-		 * Field-based delete leaves qos_rule_hdl == 0 and matches on
-		 * the full filter spec.
-		 */
-		if (qos_param->qos_rule_hdl) {
-			if (node->qos_id != qos_param->qos_rule_hdl)
+	/*
+	 * Drain in batches until the node is empty. A catch-all filter can hold
+	 * more rules than one batch, and the caller frees the node right after
+	 * this returns, so anything left behind would leak in HW.
+	 */
+	do {
+		n = 0;
+		mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+		list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
+			if (!ipa_be_qos_node_matches_delete(node, qos_param))
 				continue;
-		} else {
-			if (node->config.traffic_class != qos_param->traffic_class ||
-			    node->config.flt_cat != qos_param->flt_cat ||
-			    node->config.ip_type != qos_param->ip_type ||
-			    node->config.src_ip_addr != qos_param->src_ip_addr ||
-			    node->config.dst_ip_addr != qos_param->dst_ip_addr ||
-			    node->config.src_port_start != qos_param->src_port_start ||
-			    node->config.src_port_end != qos_param->src_port_end ||
-			    node->config.dst_port_start != qos_param->dst_port_start ||
-			    node->config.dst_port_end != qos_param->dst_port_end ||
-			    node->config.protocol != qos_param->protocol ||
-			    node->config.dscp != qos_param->dscp ||
-			    node->config.pcp != qos_param->pcp ||
-			    memcmp(node->config.src_v6_ip_addr, qos_param->src_v6_ip_addr,
-				   sizeof(qos_param->src_v6_ip_addr)) ||
-			    memcmp(node->config.dst_v6_ip_addr, qos_param->dst_v6_ip_addr,
-				   sizeof(qos_param->dst_v6_ip_addr)) ||
-			    memcmp(node->config.dst_mac_addr, qos_param->dst_mac_addr,
-				   sizeof(qos_param->dst_mac_addr)) ||
-			    memcmp(node->config.src_mac_addr, qos_param->src_mac_addr,
-				   sizeof(qos_param->src_mac_addr)))
-				continue;
+			n = ipa_be_qos_take_all_rules(node, entries, 0,
+						      MAX_QOS_DEL_BATCH);
+			break;
 		}
+		mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
-		rule_hdl = node->config.qos_rule_hdl;
-		proc_ctx_hdl = node->config.proc_ctx_hdl;
-		ip_type = (enum ipa_ip_type)node->config.ip_type;
-		/* Capture before clearing; used for the retime decision below. */
-		strscpy(retime_dev, node->config.dev_name, sizeof(retime_dev));
-		node->config.qos_rule_hdl = 0;
-		node->config.proc_ctx_hdl = 0;
-		break;
-	}
-	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+		for (i = 0; i < n; i++) {
+			IPA_BE_DBG("Deleting QoS route rule hdl %u on DELETE event\n",
+				   entries[i].rule_hdl);
+			ipa_be_qos_delete_hw_rule(&entries[i]);
+		}
+		total += n;
+	} while (n == MAX_QOS_DEL_BATCH);
 
-	if (rule_hdl) {
-		IPA_BE_DBG("Deleting QoS route rule hdl %u on DELETE event\n", rule_hdl);
-		ipa_delete_route_rule(false, rule_hdl, ip_type);
-		/* Restore this interface's BE pipes if this was the last rule. */
-		ipa_be_qos_retime_on_rule_del(retime_dev);
-	} else {
-		IPA_BE_DBG("QoS entry matched but no rule installed (hdl == 0)\n");
-	}
-	if (proc_ctx_hdl)
-		__ipa3_release_hdr_proc_ctx(proc_ctx_hdl);
-
-	if (!rule_hdl) {
-		IPA_BE_ERR("ipa_be_delete_qos_route_rule: no matching entry found\n");
+	if (!total) {
+		IPA_BE_ERR("No matching QoS entry, or it had no rule installed\n");
 		return -ENOENT;
 	}
+
 	return 0;
 }
 
@@ -1935,7 +2361,13 @@ void ipa_be_flush_qos_route_rules(void)
 
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
-		if (node->config.qos_rule_hdl)
+		/* A degraded node (install-time rules[] alloc failure) has
+		 * num_rules == 0 but still holds one handle in the mirror, and
+		 * take_all_rules() will take it — so count it, or the array is
+		 * short and that rule gets silently skipped. */
+		if (node->num_rules)
+			max += node->num_rules;
+		else if (node->config.qos_rule_hdl)
 			max++;
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
@@ -1957,16 +2389,10 @@ void ipa_be_flush_qos_route_rules(void)
 
 			mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 			list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
-				if (!node->config.qos_rule_hdl)
-					continue;
 				if (batch_n >= MAX_QOS_DEL_BATCH)
 					break;
-				batch[batch_n].rule_hdl     = node->config.qos_rule_hdl;
-				batch[batch_n].proc_ctx_hdl = node->config.proc_ctx_hdl;
-				batch[batch_n].ip_type      = node->config.ip_type;
-				node->config.qos_rule_hdl   = 0;
-				node->config.proc_ctx_hdl   = 0;
-				batch_n++;
+				batch_n = ipa_be_qos_take_all_rules(node, batch,
+						batch_n, MAX_QOS_DEL_BATCH);
 			}
 			mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
@@ -1988,18 +2414,14 @@ void ipa_be_flush_qos_route_rules(void)
 	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
 		if (!node->config.qos_rule_hdl)
 			continue;
-		if (n < max) {
-			entries[n].rule_hdl = node->config.qos_rule_hdl;
-			entries[n].proc_ctx_hdl = node->config.proc_ctx_hdl;
-			entries[n].ip_type = node->config.ip_type;
-			n++;
-		}
-		node->config.qos_rule_hdl = 0;
-		node->config.proc_ctx_hdl = 0;
+		n = ipa_be_qos_take_all_rules(node, entries, n, max);
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	for (i = 0; i < n; i++) {
+		/* Not ipa_be_qos_delete_hw_rule(): retime_on_flush() below
+		 * resets every interface's count directly, so a per-rule
+		 * decrement here would double it. */
 		IPA_BE_DBG("Flushing QoS route rule hdl %u\n", entries[i].rule_hdl);
 		ipa_delete_route_rule(false, entries[i].rule_hdl,
 				      (enum ipa_ip_type)entries[i].ip_type);
@@ -2055,28 +2477,20 @@ void ipa_be_cleanup_tc_bitmap_rules(const char *dev_name,
 		if (!node->config.qos_rule_hdl)
 			continue;
 
-		if (n < MAX_QOS_DEL_BATCH) {
-			entries[n].rule_hdl     = node->config.qos_rule_hdl;
-			entries[n].proc_ctx_hdl = node->config.proc_ctx_hdl;
-			entries[n].ip_type      = node->config.ip_type;
-			n++;
-			node->config.qos_rule_hdl  = 0;
-			node->config.proc_ctx_hdl  = 0;
-		} else {
-			IPA_BE_ERR("Too many QoS rules to delete in one pass (max %d) — remaining will be retried on next tc_bitmap update\n",
+		if (n >= MAX_QOS_DEL_BATCH) {
+			IPA_BE_ERR("QoS delete batch full (max %d) — remaining retried on next tc_bitmap update\n",
 				   MAX_QOS_DEL_BATCH);
 			break;
 		}
+		n = ipa_be_qos_take_all_rules(node, entries, n,
+					      MAX_QOS_DEL_BATCH);
 	}
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	for (i = 0; i < n; i++) {
 		IPA_BE_DBG("Removing QoS rule hdl %u (TC removed from bitmap)\n",
 			   entries[i].rule_hdl);
-		ipa_delete_route_rule(false, entries[i].rule_hdl,
-				      (enum ipa_ip_type)entries[i].ip_type);
-		if (entries[i].proc_ctx_hdl)
-			__ipa3_release_hdr_proc_ctx(entries[i].proc_ctx_hdl);
+		ipa_be_qos_delete_hw_rule(&entries[i]);
 	}
 }
 
@@ -2161,7 +2575,11 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	for (i = 0; i < n; i++) {
-		int ret = ipa_be_install_qos_route_rule(&tasks[i].config);
+		struct ipa3_qos_hw_rule *rules = NULL;
+		uint16_t num_rules = 0;
+		int ret = ipa_be_install_qos_route_rule(&tasks[i].config,
+						       &rules, &num_rules,
+						       NULL, 0);
 
 		if (!ret && tasks[i].config.qos_rule_hdl) {
 			struct ipa_qos_rule_installed_msg *evt;
@@ -2172,6 +2590,9 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 				tasks[i].config.qos_rule_hdl;
 			tasks[i].orig->config.proc_ctx_hdl =
 				tasks[i].config.proc_ctx_hdl;
+			kfree(tasks[i].orig->rules);
+			tasks[i].orig->rules = rules;
+			tasks[i].orig->num_rules = num_rules;
 			mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 			IPA_BE_DBG("Installed QoS rule hdl %u for TC %u "
 				   "(new bitmap)\n",
@@ -2199,6 +2620,7 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 					 ipa_qos_rule_installed_evt_free))
 				kfree(evt);
 		} else {
+			kfree(rules);
 			failed_count++;
 			IPA_BE_ERR("Failed to install QoS rule for TC %u (ret=%d)\n",
 				   tasks[i].config.traffic_class, ret);
@@ -2236,6 +2658,9 @@ static int ipa_ipv4_create_rule(struct ipa_ipv4_rule_create_msg v4_msg)
 	ip_addr_t flow_ip_key = {0};
 	ip_addr_t wan_ip = {0};
 	uint32_t flow_interface_num = 0;
+	/* Host-order L4 ports, assigned alongside lan_client_ip / wan_ip during
+	 * direction normalisation so the client/peer sides cannot drift apart. */
+	uint16_t client_port = 0, peer_port = 0;
 	mac_addr_t mac, wan_mac;
 	enum ipa_backhaul_type backhaul_type = IPA_BACKHAUL_TYPE_UNKNOWN;
 	struct ipa_clientdb_mapping_instance *mapping = NULL;
@@ -2363,6 +2788,10 @@ static int ipa_ipv4_create_rule(struct ipa_ipv4_rule_create_msg v4_msg)
 			mtu_size           = v4_msg.conn_rule.flow_mtu;
 			lan_client_ip[0]   = v4_msg.tuple.flow_ip;
 			wan_ip[0]          = v4_msg.conn_rule.return_ip_xlate;
+			/* Ports follow the same side as the addresses above: the
+			 * client is the flow side on an uplink flow. */
+			client_port        = ntohs(v4_msg.tuple.flow_ident);
+			peer_port          = ntohs(v4_msg.conn_rule.return_ident_xlate);
 			flow_interface_num = v4_msg.conn_rule.flow_interface_num;
 			memcpy(mac, v4_msg.conn_rule.flow_mac, IPA_MAC_ADDR_SIZE);
 			memcpy(wan_mac, v4_msg.conn_rule.return_mac, IPA_MAC_ADDR_SIZE);
@@ -2374,6 +2803,13 @@ static int ipa_ipv4_create_rule(struct ipa_ipv4_rule_create_msg v4_msg)
 			mtu_size           = v4_msg.conn_rule.return_mtu;
 			lan_client_ip[0]   = v4_msg.conn_rule.return_ip_xlate;
 			wan_ip[0]          = v4_msg.tuple.flow_ip;
+			/* Downlink: the client is the return side, so its port is
+			 * the translated return ident — matching lan_client_ip
+			 * above, which is also the translated (private) address.
+			 * Using tuple.flow_ident here would give the WAN peer's
+			 * port and the filter would silently never match. */
+			client_port        = ntohs(v4_msg.conn_rule.return_ident_xlate);
+			peer_port          = ntohs(v4_msg.tuple.flow_ident);
 			flow_interface_num = v4_msg.conn_rule.return_interface_num;
 			memcpy(mac, v4_msg.conn_rule.return_mac, IPA_MAC_ADDR_SIZE);
 			memcpy(wan_mac, v4_msg.conn_rule.flow_mac, IPA_MAC_ADDR_SIZE);
@@ -2584,7 +3020,9 @@ static int ipa_ipv4_create_rule(struct ipa_ipv4_rule_create_msg v4_msg)
 			v4_msg.conn_rule.return_mac,
 			v4_msg.vlan_primary_rule.egress_vlan_tag,
 			lan_client_ip[0],
-			NULL);
+			NULL,
+			client_port, peer_port,
+			v4_msg.tuple.protocol);
 
 		/* Add NAT entry */
 		ret = ipa_be_addpdn(v4_msg, pdn_iface);
@@ -2730,6 +3168,9 @@ static int ipa_ipv6_create_rule(struct ipa_ipv6_rule_create_msg v6_msg)
 	uint32_t mtu_size = 0;
 	uint32_t *flow_ip_ptr = NULL;
 	uint32_t flow_interface_num = 0;
+	/* Host-order L4 ports, assigned alongside flow_ip_ptr / wan_ip_ptr
+	 * during direction normalisation. */
+	uint16_t client_port = 0, peer_port = 0;
 	ip_addr_t ret_ip6_key = {0};
 	ip_addr_t flow_ip6_key = {0};
 	mac_addr_t mac, wan_mac;
@@ -2851,6 +3292,9 @@ static int ipa_ipv6_create_rule(struct ipa_ipv6_rule_create_msg v6_msg)
 			mtu_size           = v6_msg.conn_rule.flow_mtu;
 			flow_ip_ptr        = (uint32_t *)&v6_msg.tuple.flow_ip;
 			wan_ip_ptr         = (uint32_t *)&v6_msg.tuple.return_ip;
+			/* Ports follow the same side as the addresses above. */
+			client_port        = ntohs(v6_msg.tuple.flow_ident);
+			peer_port          = ntohs(v6_msg.tuple.return_ident);
 			flow_interface_num = v6_msg.conn_rule.flow_interface_num;
 			memcpy(mac, v6_msg.conn_rule.flow_mac, IPA_MAC_ADDR_SIZE);
 			memcpy(wan_mac, v6_msg.conn_rule.return_mac, IPA_MAC_ADDR_SIZE);
@@ -2862,6 +3306,11 @@ static int ipa_ipv6_create_rule(struct ipa_ipv6_rule_create_msg v6_msg)
 			mtu_size           = v6_msg.conn_rule.return_mtu;
 			flow_ip_ptr        = (uint32_t *)&v6_msg.tuple.return_ip;
 			wan_ip_ptr         = (uint32_t *)&v6_msg.tuple.flow_ip;
+			/* Downlink: the client is the return side, so take the
+			 * return ident as the client port. Reversing these makes
+			 * the filter silently never match. */
+			client_port        = ntohs(v6_msg.tuple.return_ident);
+			peer_port          = ntohs(v6_msg.tuple.flow_ident);
 			flow_interface_num = v6_msg.conn_rule.return_interface_num;
 			memcpy(mac, v6_msg.conn_rule.return_mac, IPA_MAC_ADDR_SIZE);
 			memcpy(wan_mac, v6_msg.conn_rule.flow_mac, IPA_MAC_ADDR_SIZE);
@@ -3069,7 +3518,9 @@ static int ipa_ipv6_create_rule(struct ipa_ipv6_rule_create_msg v6_msg)
 				v6_msg.conn_rule.return_mac,
 				v6_msg.vlan_primary_rule.egress_vlan_tag,
 				0,
-				(const __be32 *)flow_ip_ptr);
+				(const __be32 *)flow_ip_ptr,
+				client_port, peer_port,
+				v6_msg.tuple.protocol);
 
 			/* Add CT entry */
 			ret = ipa_be_add_v6_ct_entry(v6_msg, pdn_iface, lan2lan);
@@ -3462,6 +3913,11 @@ void ipa_ipv4_destroy_rule(struct ipa_ipv4_rule_destroy_msg *msg)
 			IPA_BE_DBG("Entry %pI4n has other references ref count decreased %d\n", &msg->tuple.return_ip, ref);
 		} else if (ref == 0) {
 			IPA_BE_DBG("Ref now %d, deleting route rule\n", ref);
+#ifdef CONFIG_ECM_CONVERGENCE
+			/* LAN2LAN endpoint is a client; reclaim before the
+			 * header below. */
+			ipa_be_delete_qos_rules_for_client(ret_addr);
+#endif
 			if (rt_hdl) {
 				ipa_delete_route_rule(lan2lan, rt_hdl, IPA_IP_v4);
 
@@ -3492,6 +3948,10 @@ void ipa_ipv4_destroy_rule(struct ipa_ipv4_rule_destroy_msg *msg)
 			IPA_BE_DBG("Entry %pI4n has other references ref count decreased %d\n", &msg->tuple.flow_ip, ref);
 		} else if (ref == 0) {
 			IPA_BE_DBG("Ref now %d, deleting route rule\n", ref);
+#ifdef CONFIG_ECM_CONVERGENCE
+			/* The other LAN2LAN client. */
+			ipa_be_delete_qos_rules_for_client(flow_addr);
+#endif
 			if (rt_hdl) {
 				ipa_delete_route_rule(lan2lan, rt_hdl, IPA_IP_v4);
 
@@ -3547,6 +4007,28 @@ void ipa_ipv4_destroy_rule(struct ipa_ipv4_rule_destroy_msg *msg)
 			lan2lan, &hdr_hdl, &proc_ctx_hdl, proc_ctx_name);
 
 		ref = ipa_be_mapping_deref_and_delete(lan_client_ip, lan2lan, NULL);
+
+#ifdef CONFIG_ECM_CONVERGENCE
+		/*
+		 * Last flow for this client: reclaim its QoS rules before the
+		 * block below frees the L2 header they hold a ref on, or the
+		 * header is left orphaned. for_client() matches
+		 * rules[].client_addr; the MAC/IP-keyed sweeps additionally
+		 * cover degraded nodes that have no recorded client identity.
+		 */
+		if (ref == 0) {
+			ipa_be_delete_qos_rules_for_client(lan_client_ip);
+			ipa_be_delete_qos_rules_for_connection(
+				msg->conn_rule.flow_mac,
+				msg->conn_rule.return_mac);
+			/*
+			 * Key on lan_client_ip, not msg->tuple.flow_ip, which is
+			 * the WAN peer on a downlink flow — an IP-keyed filter's
+			 * dst_ip_addr is the client's address.
+			 */
+			ipa_be_delete_ip_keyed_qos_rules_v4(lan_client_ip[0]);
+		}
+#endif
 		if (ref == 0 && rt_hdl) {
 			ipa_delete_route_rule(lan2lan, rt_hdl, IPA_IP_v4);
 
@@ -3602,18 +4084,15 @@ void ipa_ipv4_destroy_rule(struct ipa_ipv4_rule_destroy_msg *msg)
 			 * state is still active, so Q6's lookup succeeds.
 			 */
 #ifdef CONFIG_ECM_CONVERGENCE
-			/* Hold ipa_client_db_lock across the entire QoS cleanup sequence to
-			 * prevent a race where Thread B adds a connection and installs
-			 * catch-all rules between our MAC/IP deletions and the NULL check.
-			 * Lock hierarchy: ipa_client_db_lock → msg_qos_param_lock.
+			/*
+			 * The MAC/IP-keyed QoS deletes moved up to the ref == 0
+			 * teardown above, ahead of the header cleanup (and out of
+			 * this ETH-only branch, so MODEM gets them too). The lock
+			 * still covers the catch-all decision below; catch-all
+			 * nodes are disjoint from the MAC/IP-keyed ones that
+			 * moved. Hierarchy: ipa_client_db_lock -> msg_qos_param_lock.
 			 */
 			mutex_lock(&ipa_client_db_lock);
-			ipa_be_delete_qos_rules_for_connection(
-				msg->conn_rule.flow_mac,
-				msg->conn_rule.return_mac);
-			ipa_be_delete_ip_keyed_qos_rules_v4(
-				msg->tuple.flow_ip);
-
 			ipa_be_delete_entry(*msg, false);
 
 			if (ipa_db_mappings == NULL)
@@ -3728,6 +4207,18 @@ void ipa_ipv6_destroy_rule(struct ipa_ipv6_rule_destroy_msg *msg)
 			IPA_BE_DBG("Entry %pI6n has other references, ref count decreased to %d\n", &msg->tuple.return_ip, ref);
 		} else if (ref == 0) {
 			IPA_BE_DBG("Ref now %d, deleting route rule\n", ref);
+#ifdef CONFIG_ECM_CONVERGENCE
+			/*
+			 * Reclaim this client's QoS rules before the header below.
+			 * Gated on lan2lan, not the enclosing condition: this block
+			 * also runs for uplink LAN2WAN, where tuple.return_ip is
+			 * the WAN peer, not a client (that case is handled via
+			 * flow_ip in the LAN2WAN branch).
+			 */
+			if (lan2lan)
+				ipa_be_delete_qos_rules_for_client(
+					(uint32_t *)&msg->tuple.return_ip);
+#endif
 			if (rt_hdl > 0) {
 				if (ipa_ipv6_delete_route_rule(*msg, lan2lan, rt_hdl, IPA_IP_v6) != 0) {
 					IPA_BE_ERR("Failed to delete return flow route rule hdl %d\n", rt_hdl);
@@ -3776,6 +4267,11 @@ void ipa_ipv6_destroy_rule(struct ipa_ipv6_rule_destroy_msg *msg)
 			IPA_BE_DBG("Entry %pI6n has other references, ref count decreased to %d\n", &msg->tuple.flow_ip, ref);
 		} else if (ref == 0) {
 			IPA_BE_DBG("Ref now %d, deleting route rule\n", ref);
+#ifdef CONFIG_ECM_CONVERGENCE
+			/* The other LAN2LAN client (already inside if (lan2lan)). */
+			ipa_be_delete_qos_rules_for_client(
+				(uint32_t *)&msg->tuple.flow_ip);
+#endif
 			if (rt_hdl) {
 				if (ipa_delete_route_rule(lan2lan, rt_hdl, IPA_IP_v6) != 0) {
 					IPA_BE_ERR("Failed to delete forward flow route rule hdl %d\n", rt_hdl);
@@ -3833,6 +4329,19 @@ void ipa_ipv6_destroy_rule(struct ipa_ipv6_rule_destroy_msg *msg)
 			lan2lan, &hdr_hdl, &proc_ctx_hdl, proc_ctx_name);
 
 		ref = ipa_be_mapping_deref_and_delete(flow_ip_ptr, lan2lan, NULL);
+
+#ifdef CONFIG_ECM_CONVERGENCE
+		/* Same as the v4 path: reclaim before the header cleanup. */
+		if (ref == 0) {
+			ipa_be_delete_qos_rules_for_client(flow_ip_ptr);
+			ipa_be_delete_qos_rules_for_connection(
+				msg->conn_rule.flow_mac,
+				msg->conn_rule.return_mac);
+			/* Client address, not tuple.flow_ip (the WAN peer on DL). */
+			ipa_be_delete_ip_keyed_qos_rules_v6(
+				(const __be32 *)flow_ip_ptr);
+		}
+#endif
 		if (ref == 0 && rt_hdl) {
 			ipa_ipv6_delete_route_rule(*msg, lan2lan, rt_hdl, IPA_IP_v6);
 
@@ -3903,18 +4412,10 @@ void ipa_ipv6_destroy_rule(struct ipa_ipv6_rule_destroy_msg *msg)
 			ipa_be_teardown_pdn_dl_rules(pdn_iface, IPA_IP_v6);
 
 #ifdef CONFIG_ECM_CONVERGENCE
-			/* Hold ipa_client_db_lock across the entire QoS cleanup sequence to
-			 * prevent a race where Thread B adds a connection and installs
-			 * catch-all rules between our MAC/IP deletions and the NULL check.
-			 * Lock hierarchy: ipa_client_db_lock → msg_qos_param_lock.
-			 */
+			/* MAC/IP-keyed deletes moved up to the ref == 0 teardown
+			 * above; see the v4 path. Hierarchy:
+			 * ipa_client_db_lock -> msg_qos_param_lock. */
 			mutex_lock(&ipa_client_db_lock);
-			ipa_be_delete_qos_rules_for_connection(
-				msg->conn_rule.flow_mac,
-				msg->conn_rule.return_mac);
-			ipa_be_delete_ip_keyed_qos_rules_v6(
-				msg->tuple.flow_ip);
-
 			/* Handle IPv6 CT entry deletion (also removes client from mapping) */
 			ipa_be_handle_v6_ct_deletion(msg, false);
 
@@ -4802,8 +5303,9 @@ static int ipa_be_qos_install_one_rule(
 		qos_param->qos_rule_hdl = rt_rule->rules[0].rt_rule_hdl;
 		qos_param->proc_ctx_hdl = proc_ctx_hdl;
 		IPA_BE_DBG("QoS route rule installed, hdl: %d\n", qos_param->qos_rule_hdl);
-		/* Tighten this interface's BE pipes if this is the first rule. */
-		ipa_be_qos_retime_on_rule_add(qos_param->dev_name);
+		/* Keyed on the pipe's own interface: dev_name is not trusted. */
+		ipa_be_qos_retime_on_rule_add(
+			ipa_be_qos_retime_iface(tx_prop, tx_index));
 	}
 
 	if (retval && proc_ctx_hdl > 0) {
@@ -4941,18 +5443,62 @@ static int ipa_be_qos_resolve_tx_pipe(const char *iface_name,
 	return 0;
 }
 
+/* Record a just-installed rule against the client it was scoped to.
+ * @qos_param carries the handles ipa_be_qos_install_one_rule() just wrote. */
+static void ipa_be_qos_record_rule(struct ipa3_qos_hw_rule *rules,
+				   uint16_t *num_rules, uint16_t cap,
+				   const uint32_t *client_addr,
+				   const struct ipa_ioc_qos_config *qos_param,
+				   const char *iface)
+{
+	struct ipa3_qos_hw_rule *r;
+
+	if (!rules || *num_rules >= cap)
+		return;
+	r = &rules[(*num_rules)++];
+	memcpy(r->client_addr, client_addr, sizeof(r->client_addr));
+	r->rule_hdl = qos_param->qos_rule_hdl;
+	r->proc_ctx_hdl = qos_param->proc_ctx_hdl;
+	r->ip_type = qos_param->ip_type;
+	strscpy(r->iface, iface, sizeof(r->iface));
+}
+
 /**
  * ipa_be_install_qos_route_rule - Install a QoS routing rule in IPA
  * @qos_param: QoS configuration parameters including IP tuple, traffic class,
  *             DSCP marking, and interface information
+ * @out_rules: [out] optional kmalloc'd array of every rule installed, each
+ *             tagged with its client address, for the caller to attach to the
+ *             cache node and later kfree.
+ * @out_num_rules: [out] count for @out_rules; required if @out_rules is set.
+ * @only_clients: optional array of client addresses (each 4 words, same layout
+ *               and byte order as ip_addr_t). When NULL the multi-client path
+ *               installs a rule for every matching active client, as before.
+ *               When set, that path is restricted to the intersection of the
+ *               active clients and this set — used by the flow-gated install
+ *               trigger (one client, the one whose flow matched) and by the
+ *               ADD-time NAT/CT scan (every client with a live matching flow).
+ *               Addresses in the set that are not active clients simply match
+ *               nothing, which is what lets the NAT scan over-collect
+ *               candidates without having to consult clientdb under the NAT
+ *               locks. Ignored by the single-client (MAC+VLAN) and
+ *               explicit-dst-IP paths, which already target one client.
+ * @num_only_clients: number of entries in @only_clients; 0 when it is NULL.
  *
  * Implements the same logic as ipa_ipv4_add_route_rule in ipa_be_clientdb.c
  * but selects the TX pipe based on traffic_class using tc_bmap, and adds
  * IP tuple matching attributes (src/dst IP, ports, protocol, DSCP).
  *
+ * qos_param->qos_rule_hdl / proc_ctx_hdl are left holding the first installed
+ * rule's pair, so a caller that cannot take @out_rules still has one handle.
+ *
  * Return: 0 on success, negative errno on failure
  */
-int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
+int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param,
+				  struct ipa3_qos_hw_rule **out_rules,
+				  uint16_t *out_num_rules,
+				  const uint32_t (*only_clients)[4],
+				  int num_only_clients)
 {
 	int retval = 0;
 	struct ipa_ioc_query_intf_tx_props *tx_prop = NULL;
@@ -4973,6 +5519,11 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 	 */
 	char iface_name[IPA_RESOURCE_NAME_MAX] = {0};
 	uint32_t iface_num = 0;
+	struct ipa3_qos_hw_rule *rules = NULL;
+	uint16_t num_rules = 0, rules_cap = 0;
+	bool first_installed = false;
+	uint32_t first_rule_hdl = 0;
+	uint32_t first_proc_ctx_hdl = 0;
 	struct qos_client_entry {
 		ip_addr_t addr;
 		int hdr_hdl;
@@ -5210,11 +5761,26 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 						     mi_hdr_hdl, mi_addr,
 						     qos_param->src_mac_addr,
 						     qos_param->dst_mac_addr);
+		if (!retval && out_rules) {
+			rules_cap = 1;
+			rules = kcalloc(rules_cap, sizeof(*rules), GFP_KERNEL);
+			ipa_be_qos_record_rule(rules, &num_rules, rules_cap,
+					       mi_addr, qos_param,
+					       ipa_be_qos_retime_iface(tx_prop, tx_index));
+		}
 	} else if (iterate_all_clients) {
 		/*
-		 * No MAC/IP filter (or MAC filter with no VLAN): snapshot all
+		 * No MAC/IP filter (or MAC filter with no VLAN): snapshot the
 		 * matching active clients under lock, then install one rule per
 		 * client with their IP as dst_addr.
+		 *
+		 * When @only_client is set the snapshot is restricted to that one
+		 * client: the flow-gated trigger has already established that this
+		 * client has a flow matching the filter's L4 criteria, so fanning
+		 * out to every client on the interface would install rules for
+		 * clients with no matching traffic. With @only_client NULL the
+		 * behaviour is unchanged (install for all matching clients), which
+		 * is what the ADD ioctl and the tc_bmap path still want.
 		 *
 		 * NOTE: ipa_be_qos_install_one_rule() writes qos_param->qos_rule_hdl
 		 * on each successful install. For this multi-client path, only the
@@ -5245,10 +5811,14 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 			if (mac_filter_active &&
 			    memcmp(it->mac_addr_t, mac_filter, IPA_MAC_ADDR_SIZE))
 				continue;
-			/* Scope the filter to its interface when both names are
-			 * known. An empty dev_name means "any interface": the
-			 * HAL sends none for WLAN. */
-			if (qos_param->dev_name[0] && it->iface_name[0] &&
+			if (only_clients &&
+			    !ipa_be_qos_addr_in_set(it->address, only_clients,
+						    num_only_clients))
+				continue;
+			/* Without a flow-gated client set, stay on the filter's
+			 * interface. An empty dev_name means any interface. */
+			if (!only_clients && qos_param->dev_name[0] &&
+			    it->iface_name[0] &&
 			    strcmp(qos_param->dev_name, it->iface_name))
 				continue;
 			capacity++;
@@ -5256,8 +5826,9 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 		mutex_unlock(&ipa_client_db_lock);
 
 		if (!capacity) {
-			IPA_BE_DBG("No active clients matching ip_type %d; skipping QoS rule\n",
-				   qos_param->ip_type);
+			IPA_BE_DBG("No active clients matching ip_type %d%s; skipping QoS rule\n",
+				   qos_param->ip_type,
+				   only_clients ? " (restricted to matching flows)" : "");
 			goto cleanup;
 		}
 
@@ -5284,8 +5855,14 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 			if (mac_filter_active &&
 			    memcmp(it->mac_addr_t, mac_filter, IPA_MAC_ADDR_SIZE))
 				continue;
-			/* Keep in sync with the counting pass above. */
-			if (qos_param->dev_name[0] && it->iface_name[0] &&
+			if (only_clients &&
+			    !ipa_be_qos_addr_in_set(it->address, only_clients,
+						    num_only_clients))
+				continue;
+			/* Without a flow-gated client set, stay on the filter's
+			 * interface. An empty dev_name means any interface. */
+			if (!only_clients && qos_param->dev_name[0] &&
+			    it->iface_name[0] &&
 			    strcmp(qos_param->dev_name, it->iface_name))
 				continue;
 
@@ -5309,14 +5886,29 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 			goto cleanup;
 		}
 
+		/* On alloc failure fall back to tracking only the first rule via
+		 * qos_param, rather than failing an otherwise-working install. */
+		if (out_rules) {
+			rules_cap = num_clients;
+			rules = kcalloc(rules_cap, sizeof(*rules), GFP_KERNEL);
+			if (!rules) {
+				rules_cap = 0;
+				IPA_BE_ERR("No memory to track %d QoS rules; only the first will be deletable\n",
+					   num_clients);
+			}
+		}
+
 		retval = -EFAULT; /* assume failure; cleared on first successful install */
 		for (int c = 0; c < num_clients; c++) {
 			struct ipa_ioc_query_intf_tx_props *client_tx_prop = NULL;
+			char client_iface[IPA_RESOURCE_NAME_MAX];
 			int client_tx_index;
 			int r;
 
-			/* Cleared before resolve: a skipped iteration must not
-			 * leave a previous client's handle here to be cached. */
+			/* Cleared before resolve so we observe only what THIS
+			 * install allocated: a skipped iteration must not leave
+			 * a previous client's handles here to be recorded. */
+			qos_param->qos_rule_hdl = 0;
 			qos_param->proc_ctx_hdl = 0;
 
 			r = ipa_be_qos_resolve_tx_pipe(clients[c].iface_name,
@@ -5335,21 +5927,38 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 							clients[c].addr,
 							qos_param->src_mac_addr,
 							qos_param->dst_mac_addr);
+			strscpy(client_iface,
+				ipa_be_qos_retime_iface(client_tx_prop, client_tx_index),
+				sizeof(client_iface));
 			kfree(client_tx_prop);
 			if (r) {
 				IPA_BE_ERR("Failed to install QoS rule for client %d: %d\n",
 					   c, r);
-			} else {
-				retval = 0;
-				/* Cache keeps only the last client's handle, so
-				 * drop the install-time ref for the others (the
-				 * rt rule holds its own) and clear it. */
-				if (c < num_clients - 1 && qos_param->proc_ctx_hdl) {
-					__ipa3_release_hdr_proc_ctx(qos_param->proc_ctx_hdl);
-					qos_param->proc_ctx_hdl = 0;
-				}
+				continue;
+			}
+			retval = 0;
+
+			/* First success also becomes the qos_param/config mirror. */
+			if (!first_installed) {
+				first_installed = true;
+				first_rule_hdl = qos_param->qos_rule_hdl;
+				first_proc_ctx_hdl = qos_param->proc_ctx_hdl;
+				ipa_be_qos_record_rule(rules, &num_rules, rules_cap,
+						       clients[c].addr, qos_param,
+						       client_iface);
+			} else if (num_rules < rules_cap) {
+				ipa_be_qos_record_rule(rules, &num_rules, rules_cap,
+						       clients[c].addr, qos_param,
+						       client_iface);
+			} else if (qos_param->proc_ctx_hdl) {
+				/* Untracked: leave only the rule's own ref. */
+				__ipa3_release_hdr_proc_ctx(qos_param->proc_ctx_hdl);
 			}
 		}
+
+		/* Restore the primary pair for the caller/cache node. */
+		qos_param->qos_rule_hdl = first_rule_hdl;
+		qos_param->proc_ctx_hdl = first_proc_ctx_hdl;
 	} else {
 		/* Explicit dst_ip case: use dst_ip_addr/dst_v6_ip_addr as client address. */
 		ip_addr_t ip_client_addr = {0};
@@ -5365,11 +5974,117 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
 						     dst_ip_hdr_hdl, ip_client_addr,
 						     qos_param->src_mac_addr,
 						     qos_param->dst_mac_addr);
+		if (!retval && out_rules) {
+			rules_cap = 1;
+			rules = kcalloc(rules_cap, sizeof(*rules), GFP_KERNEL);
+			ipa_be_qos_record_rule(rules, &num_rules, rules_cap,
+					       ip_client_addr, qos_param,
+					       ipa_be_qos_retime_iface(tx_prop, tx_index));
+		}
 	}
 
 cleanup:
+	if (out_rules && retval == 0 && num_rules) {
+		*out_rules = rules;
+		*out_num_rules = num_rules;
+	} else {
+		kfree(rules);
+		if (out_rules) {
+			*out_rules = NULL;
+			*out_num_rules = 0;
+		}
+	}
 	kfree(clients);
 	kfree(tx_prop);
 	return retval;
+}
+
+/* Cap on how many distinct clients one ADD-time scan will install for. The QoS
+ * cache holds at most IPA_MAX_QOS_CACHE_RULES filters and the rule_id pool is
+ * 767 per family, so an unbounded scan on a large deployment could exhaust the
+ * pool from a single ADD. Clients beyond the cap are not lost: they install on
+ * their next matching flow via the per-flow trigger. */
+#define IPA_QOS_ADD_SCAN_MAX_CLIENTS 32
+
+/**
+ * ipa_be_install_qos_route_rule_at_add - install a newly added QoS filter,
+ * flow-gated for catch-all filters.
+ * @qos_param: the filter being added
+ * @out_rules: [out] as ipa_be_install_qos_route_rule()
+ * @out_num_rules: [out] as ipa_be_install_qos_route_rule()
+ *
+ * Entry point for the ADD ioctl. Filters that already name their target (MAC,
+ * MAC+VLAN, or an explicit dst IP) are installed unchanged.
+ *
+ * A catch-all filter (no dst_mac, no dst_ip, no VLAN) is instead installed only
+ * for clients that have a live flow matching its L4 criteria, found by scanning
+ * the NAT/CT cache. Without this an ADD would fan out to every active client
+ * regardless of traffic, which is exactly what the per-flow trigger exists to
+ * avoid — the two paths now use the same matcher, so a filter added mid-session
+ * lands on the same clients it would have accumulated flow by flow.
+ *
+ * If the scan finds nothing, no rule is installed and the filter stays dormant
+ * until a matching flow appears. A scan error (e.g. the NAT cache is not up
+ * yet) is not fatal for the same reason: the per-flow trigger still covers it.
+ *
+ * Return: 0 on success, negative errno on failure. Returns 0 with no rules when
+ *         there is simply nothing matching yet.
+ */
+int ipa_be_install_qos_route_rule_at_add(struct ipa_ioc_qos_config *qos_param,
+					 struct ipa3_qos_hw_rule **out_rules,
+					 uint16_t *out_num_rules)
+{
+	static const uint8_t null_mac[IPA_MAC_ADDR_SIZE] = {0};
+	static const uint32_t null_v6[4] = {0};
+	uint32_t (*clients)[4];
+	bool has_dst_ip, is_catch_all;
+	int n, ret;
+
+	if (!qos_param)
+		return -EINVAL;
+
+	has_dst_ip = (qos_param->dst_ip_addr != 0) ||
+		     memcmp(qos_param->dst_v6_ip_addr, null_v6, sizeof(null_v6));
+	is_catch_all = !memcmp(qos_param->dst_mac_addr, null_mac,
+			       IPA_MAC_ADDR_SIZE) &&
+		       !has_dst_ip && !qos_param->vlan_count;
+
+	if (!is_catch_all)
+		return ipa_be_install_qos_route_rule(qos_param, out_rules,
+						     out_num_rules, NULL, 0);
+
+	clients = kcalloc(IPA_QOS_ADD_SCAN_MAX_CLIENTS, sizeof(*clients),
+			  GFP_KERNEL);
+	if (!clients) {
+		/* Fall back to the previous behaviour rather than silently
+		 * installing nothing: over-installing is recoverable, a filter
+		 * that never installs is not. */
+		IPA_BE_ERR("No memory for ADD-time flow scan; installing for all clients\n");
+		return ipa_be_install_qos_route_rule(qos_param, out_rules,
+						     out_num_rules, NULL, 0);
+	}
+
+	n = ipa_be_qos_collect_flow_clients(qos_param, clients,
+					    IPA_QOS_ADD_SCAN_MAX_CLIENTS);
+	if (n <= 0) {
+		if (n < 0)
+			IPA_BE_DBG("ADD-time flow scan unavailable (%d); filter installs on its next matching flow\n",
+				   n);
+		else
+			IPA_BE_DBG("No live flow matches this filter; installing on its next matching flow\n");
+		kfree(clients);
+		if (out_rules) {
+			*out_rules = NULL;
+			*out_num_rules = 0;
+		}
+		return 0;
+	}
+
+	IPA_BE_DBG("ADD-time flow scan matched %d client(s); installing for those only\n",
+		   n);
+	ret = ipa_be_install_qos_route_rule(qos_param, out_rules,
+					    out_num_rules, clients, n);
+	kfree(clients);
+	return ret;
 }
 

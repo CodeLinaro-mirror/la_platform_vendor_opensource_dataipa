@@ -2707,12 +2707,39 @@ struct ipa_fatal_err_irq_regs {
 	u32 ipa_snoc_fec_ee;
 };
 
+/**
+ * struct ipa3_qos_hw_rule - one HW route rule installed for a QoS filter
+ * @client_addr: address of the client this rule is scoped to, same layout as
+ *		 ip_addr_t (v4 in [0], v6 across [0..3]). A catch-all filter
+ *		 installs one rule per client, so this identifies which client's
+ *		 rule this is, which is what lets a single client's departure
+ *		 remove only its own rule.
+ * @rule_hdl: HW route rule handle
+ * @proc_ctx_hdl: DSCP-marking proc_ctx handle, 0 if none
+ * @ip_type: enum ipa_ip_type the rule was installed for
+ * @iface: interface the rule's TX pipe belongs to; its BE-pipe HOLB retime
+ *	   count holds one reference for this rule
+ */
+struct ipa3_qos_hw_rule {
+	uint32_t client_addr[4];
+	uint32_t rule_hdl;
+	uint32_t proc_ctx_hdl;
+	uint8_t ip_type;
+	char iface[IPA_RESOURCE_NAME_MAX];
+};
+
 struct ipa3_qos_config_node {
 	struct list_head list;
 	struct ipa_ioc_qos_config config;
 	uint32_t qos_id; /**< Stable unique ID, assigned once at ADD, used for handle-based delete */
 	uint32_t refcount; /**< Number of userspace ADDs against this node; decremented on DELETE.
 			    *  HW rule is removed only when refcount drops to 0. */
+	/* Every HW rule installed for this filter, one per client. config.qos_rule_hdl
+	 * and config.proc_ctx_hdl mirror rules[0] (0 when there are none) because
+	 * qos_rule_hdl != 0 is read as "is this filter installed?" in many places;
+	 * keep the mirror in sync via ipa_be_qos_mirror_primary(). */
+	struct ipa3_qos_hw_rule *rules;
+	uint16_t num_rules;
 };
 
 struct ipa_ep_flt_data {

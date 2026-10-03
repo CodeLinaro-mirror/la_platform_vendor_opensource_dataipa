@@ -216,8 +216,27 @@ const char* ipa_be_cmn_response_to_string(enum ipa_cmn_response type);
 
 int ipa_be_init_if(void);
 int ipa_be_exit_if(void);
-int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param);
+/* Defined in ipa_v3/ipa_i.h; only ever handled by pointer here. */
+struct ipa3_qos_hw_rule;
+
+int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param,
+				  struct ipa3_qos_hw_rule **out_rules,
+				  uint16_t *out_num_rules,
+				  const uint32_t (*only_clients)[4],
+				  int num_only_clients);
+/* Shared with the ADD-time NAT/CT scan so it selects the same flows the
+ * per-flow install trigger would. dst_port is the client side, src_port the
+ * peer; unset filter fields are wildcards. */
+bool ipa_be_qos_tuple_matches(const struct ipa_ioc_qos_config *qos_cfg,
+			      uint16_t client_port, uint16_t peer_port,
+			      uint8_t protocol);
+/* ADD-ioctl entry point: installs a named filter as before, but flow-gates a
+ * catch-all filter to the clients that already have a matching live flow. */
+int ipa_be_install_qos_route_rule_at_add(struct ipa_ioc_qos_config *qos_param,
+					 struct ipa3_qos_hw_rule **out_rules,
+					 uint16_t *out_num_rules);
 int ipa_be_delete_qos_route_rule(struct ipa_ioc_qos_config *qos_param);
+void ipa_be_qos_discard_rules(const struct ipa3_qos_hw_rule *rules, uint16_t n);
 void ipa_be_flush_qos_route_rules(void);
 void ipa_be_cleanup_tc_bitmap_rules(const char *dev_name,
 				    enum ipa_ip_type ip,
