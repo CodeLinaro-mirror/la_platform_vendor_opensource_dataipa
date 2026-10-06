@@ -433,8 +433,8 @@ static int ipa_wdi_reg_intf_per_inst_internal(
  	memset(rx_prop, 0, sizeof(rx_prop));
  	rx_prop[0].ip = IPA_IP_v4;
 
-        rx_prop[0].src_pipe = ipa_wdi_ctx_list[in->hdl]->rx_client;
-        rx_prop[1].src_pipe = ipa_wdi_ctx_list[in->hdl]->rx_client;
+	rx_prop[0].src_pipe = ipa_wdi_ctx_list[in->hdl]->rx_client;
+	rx_prop[1].src_pipe = ipa_wdi_ctx_list[in->hdl]->rx_client;
 
  	rx_prop[0].hdr_l2_type = in->hdr_info[0].hdr_type;
  	if (in->is_meta_data_valid) {
@@ -455,6 +455,9 @@ static int ipa_wdi_reg_intf_per_inst_internal(
 				wlan_intf->metadata_mask = in->meta_data_mask;
 				wlan_intf->metadata = in->meta_data;
 				wlan_intf->hdl = in->hdl;
+				wlan_intf->tx_client = ipa_wdi_ctx_list[in->hdl]->tx_client;
+				wlan_intf->rx_client = ipa_wdi_ctx_list[in->hdl]->rx_client;
+				wlan_intf->wdi_version = ipa_wdi_ctx_list[in->hdl]->wdi_version;
 				found = true;
 				break;
 			}
@@ -466,6 +469,9 @@ static int ipa_wdi_reg_intf_per_inst_internal(
 			wlan_intf->metadata_mask = in->meta_data_mask;
 			wlan_intf->metadata = in->meta_data;
 			wlan_intf->hdl = in->hdl;
+			wlan_intf->tx_client = ipa_wdi_ctx_list[in->hdl]->tx_client;
+			wlan_intf->rx_client = ipa_wdi_ctx_list[in->hdl]->rx_client;
+			wlan_intf->wdi_version = ipa_wdi_ctx_list[in->hdl]->wdi_version;
 			INIT_LIST_HEAD(&wlan_intf->link);
 			list_add(&wlan_intf->link, &ipa_rc_wlan_info.head);
 			ipa_rc_wlan_info.size++;

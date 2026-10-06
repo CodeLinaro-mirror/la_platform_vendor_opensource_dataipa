@@ -4,6 +4,9 @@
  */
 #include "ipa_i.h"
 #include "ipahal_nat.h"
+#include <linux/ipa_wdi3.h>
+
+#define IPA_RC_TEST_MAX_WDI_INST 4
 
 static char msg_buff[IPA_MAX_MSG_LEN + 1];
 
@@ -47,25 +50,98 @@ static void ipa_test_eth_chan_not_start(enum ipa_client_type client)
 	return;
 }
 
-static void ipa_test_wlan_chan_not_start(enum ipa_client_type client)
+static void ipa_test_wlan_not_started(void)
 {
-	int ep_idx, result;
+	struct ipa_rc_wlan_intf_info *it;
+	struct {
+		enum ipa_client_type tx_client;
+		int wdi_version;
+	} insts[IPA_RC_TEST_MAX_WDI_INST];
+	int hdl_seen[IPA_RC_TEST_MAX_WDI_INST];
+	int num = 0, i, ep_idx;
+	bool dup;
 
-	ep_idx = ipa_get_ep_mapping(client);
+	spin_lock_bh(&rc_ctx->rc_lock);
+	list_for_each_entry(it, &ipa_rc_wlan_info.head, link) {
+		if (it->hdl < 0)
+			continue;
 
-	IPADBG("ep: %d\n", ep_idx);
+		dup = false;
+		for (i = 0; i < num; i++) {
+			if (hdl_seen[i] == it->hdl) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup || num >= IPA_RC_TEST_MAX_WDI_INST)
+			continue;
 
-	result = ipa3_disable_data_path(ep_idx);
-	if (result) {
-		IPAERR("disable data path failed pipe %d.\n", ep_idx);
+		hdl_seen[num] = it->hdl;
+		insts[num].tx_client = it->tx_client;
+		insts[num].wdi_version = it->wdi_version;
+		num++;
+	}
+	spin_unlock_bh(&rc_ctx->rc_lock);
+
+	if (!num) {
+		IPAERR("no registered/connected wlan wdi instance found\n");
 		return;
 	}
 
-	result = ipa3_stop_gsi_channel(ep_idx);
-	if (result)
-		IPAERR("failed to stop pipe %d\n", ep_idx);
+	for (i = 0; i < num; i++) {
+		ep_idx = ipa3_get_ep_mapping(insts[i].tx_client);
+		if (ep_idx == IPA_EP_NOT_ALLOCATED) {
+			IPAERR("invalid tx client for hdl %d\n", hdl_seen[i]);
+			continue;
+		}
+
+		IPADBG("hdl %d tx_client %d ep %d wdi_version %d\n",
+			hdl_seen[i], insts[i].tx_client, ep_idx, insts[i].wdi_version);
+
+		if (insts[i].wdi_version >= IPA_WDI_3) {
+			if (ipa3_disable_data_path(ep_idx)) {
+				IPAERR("disable data path failed pipe %d\n", ep_idx);
+				continue;
+			}
+			if (ipa3_stop_gsi_channel(ep_idx))
+				IPAERR("failed to stop pipe %d\n", ep_idx);
+		} else {
+			if (ipa3_suspend_wdi_pipe(ep_idx)) {
+				IPAERR("failed to suspend pipe %d\n", ep_idx);
+				continue;
+			}
+			if (ipa3_disable_wdi_pipe(ep_idx))
+				IPAERR("failed to disable pipe %d\n", ep_idx);
+		}
+	}
 
 	return;
+}
+
+/*
+ * Finds the WLAN producer (prod/rx) channel of the first registered WDI
+ * instance. Shared by the AP/STA filter-order test cases so the lookup
+ * logic lives in one place.
+ */
+static enum ipa_client_type ipa_test_get_wlan_prod_client(void)
+{
+	struct ipa_rc_wlan_intf_info *it;
+	enum ipa_client_type client = IPA_CLIENT_MAX;
+
+	spin_lock_bh(&rc_ctx->rc_lock);
+	list_for_each_entry(it, &ipa_rc_wlan_info.head, link) {
+		if (it->hdl < 0)
+			continue;
+
+		client = it->rx_client;
+		break;
+	}
+	spin_unlock_bh(&rc_ctx->rc_lock);
+
+	if (client == IPA_CLIENT_MAX)
+		IPAERR("no registered/connected wlan prod client found\n");
+
+	return client;
 }
 
 static void ipa_del_rt_rule_by_entry(struct ipa3_rt_entry *entry)
@@ -287,8 +363,13 @@ static void ipa_test_eth_flt_order(void)
 static void ipa_test_wlan_ap_flt_order(void)
 {
 	struct ipa_rc_wlan_intf_info *it;
+	enum ipa_client_type client;
 	uint32_t metadata;
 	bool found = false;
+
+	client = ipa_test_get_wlan_prod_client();
+	if (client == IPA_CLIENT_MAX)
+		return;
 
 	spin_lock_bh(&rc_ctx->rc_lock);
 	list_for_each_entry(it, &ipa_rc_wlan_info.head, link) {
@@ -301,7 +382,7 @@ static void ipa_test_wlan_ap_flt_order(void)
 	spin_unlock_bh(&rc_ctx->rc_lock);
 
 	if(found)
-		ipa_test_flt_order(IPA_CLIENT_WLAN2_PROD, &metadata);
+		ipa_test_flt_order(client, &metadata);
 	return;
 }
 
@@ -309,9 +390,14 @@ static void ipa_test_wlan_sta_flt_order(void)
 {
 	struct ipa3_flt_tbl *tbl;
 	struct ipa3_flt_entry *entry, *next;
+	enum ipa_client_type client;
 	int pipe;
 
-	pipe = ipa3_get_ep_mapping(IPA_CLIENT_WLAN2_PROD);
+	client = ipa_test_get_wlan_prod_client();
+	if (client == IPA_CLIENT_MAX)
+		return;
+
+	pipe = ipa3_get_ep_mapping(client);
 	if(pipe == IPA_EP_NOT_ALLOCATED) {
 		IPAERR("Invalid client.\n");
 		return;
@@ -373,11 +459,16 @@ static void ipa_test_sta_flt_order(enum ipa_client_type client, uint32_t *metada
 static void ipa_test_wlan_sta_flt_order_lvl2(void)
 {
 	struct ipa_rc_wlan_intf_info *it;
+	enum ipa_client_type client;
 	uint32_t metadata;
 	bool found = false;
 	int pipe;
 
-	pipe = ipa3_get_ep_mapping(IPA_CLIENT_WLAN2_PROD);
+	client = ipa_test_get_wlan_prod_client();
+	if (client == IPA_CLIENT_MAX)
+		return;
+
+	pipe = ipa3_get_ep_mapping(client);
 	if(pipe == IPA_EP_NOT_ALLOCATED) {
 		IPAERR("Invalid client.\n");
 		return;
@@ -394,7 +485,7 @@ static void ipa_test_wlan_sta_flt_order_lvl2(void)
 	spin_unlock_bh(&rc_ctx->rc_lock);
 
 	if(found)
-		ipa_test_sta_flt_order(IPA_CLIENT_WLAN2_PROD, &metadata);
+		ipa_test_sta_flt_order(client, &metadata);
 	return;
 }
 
@@ -452,7 +543,7 @@ ssize_t testcase_store(struct device *dev, struct device_attribute *attr,
 			break;
 		case 2:
 			//IPA_CHANNEL_WLAN_NOT_STARTED
-			ipa_test_wlan_chan_not_start(IPA_CLIENT_WLAN2_CONS);
+			ipa_test_wlan_not_started();
 			break;
 		case 3:
 			//IPA_DRIVER_ETH_PKT_DROP

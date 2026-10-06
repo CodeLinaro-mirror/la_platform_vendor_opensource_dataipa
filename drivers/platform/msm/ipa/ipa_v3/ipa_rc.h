@@ -269,6 +269,18 @@ struct ipa_rc_queue {
  *       WDI instance handle that owns this interface. Used to remove
  *       the entry only when its owning instance is cleaned up.
  *
+ * @tx_client: WDI tx (cons) client.
+ *             IPA client of the WDI instance's tx pipe (data flowing
+ *             from IPA into WLAN) that owns this interface.
+ *
+ * @rx_client: WDI rx (prod) client.
+ *             IPA client of the WDI instance's rx pipe (data flowing
+ *             from WLAN into IPA) that owns this interface.
+ *
+ * @wdi_version: WDI version.
+ *               WDI version negotiated by the owning instance, used to
+ *               pick the correct pipe disable sequence.
+ *
  * @link: List node.
  *        Used to link this WLAN interface information structure into
  *        a list.
@@ -279,6 +291,9 @@ struct ipa_rc_wlan_intf_info {
 	uint32_t metadata;
 	uint32_t metadata_mask;
 	int hdl;
+	enum ipa_client_type tx_client;
+	enum ipa_client_type rx_client;
+	int wdi_version;
 	struct list_head link;
 };
 
