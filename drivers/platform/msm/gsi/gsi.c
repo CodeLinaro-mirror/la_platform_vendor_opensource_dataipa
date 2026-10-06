@@ -6372,7 +6372,7 @@ int gsi_get_hw_ch_stats(unsigned long chan_hdl, struct gsi_hw_ch_stats *stats)
 	}
 
 	if (!gsi_ctx) {
-		GSIERR("gsi_ctx not initialized\n");
+		pr_err("%s:%d gsi_ctx not initialized\n", __func__, __LINE__);
 		return -EINVAL;
 	}
 

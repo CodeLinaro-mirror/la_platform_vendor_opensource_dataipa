@@ -1197,9 +1197,6 @@ static int ipa_eth_client_enable_pipe(
 	int ret;
 	u8 priority = 0, pipe_idx = 0;
 
-	IPA_ETH_DBG("client %d, inst_id %d, rx_idx %d, tx_idx %d\n",
-		pipe->client_info->client_type, inst_id, rx_pipe_idx, tx_pipe_idx);
-
 	if (!pipe) {
 		IPA_ETH_ERR("invalid pipe\n");
 		return -EFAULT;
@@ -1209,6 +1206,10 @@ static int ipa_eth_client_enable_pipe(
 		IPA_ETH_ERR("invalid client\n");
 		return -EFAULT;
 	}
+
+	IPA_ETH_DBG("client %d, inst_id %d, rx_idx %d, tx_idx %d\n",
+		client->client_type, inst_id, rx_pipe_idx, tx_pipe_idx);
+
 	client_type =
 		ipa_eth_get_ipa_client_type_from_pipe(pipe, rx_pipe_idx, tx_pipe_idx);
 	if (client_type == IPA_CLIENT_MAX) {

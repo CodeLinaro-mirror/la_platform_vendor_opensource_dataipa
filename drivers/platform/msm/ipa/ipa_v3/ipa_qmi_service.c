@@ -201,8 +201,9 @@ static void ipa3_handle_indication_req(struct qmi_handle *qmi_handle,
 		if (ipa3_qmi_send_endp_desc_indication(&endp_ind))
 			IPAWANERR("Failed to send eth pipe endp desc QMI\n");
 	}
-	if(ipa3_rmnet_ctx.num_mux_channel_eth &&
-			(ipa3_rmnet_ctx.num_mux_channel_eth < QMI_IPA_MAX_RMNET_ETH_INFO_V01))
+	if (ipa3_rmnet_ctx.num_mux_channel_eth &&
+			(ipa3_rmnet_ctx.num_mux_channel_eth <=
+			 QMI_IPA_MAX_RMNET_ETH_INFO_V01))
 	{
 		/* if rmnet_info comes before qmi, send all the cached info using QMI */
 		IPAWANDBG("Sending Rmnet_eth_info QMI\n");
@@ -2420,12 +2421,12 @@ int ipa3_vote_for_bus_bw(uint32_t *bw_mbps)
 {
 	int ret;
 
-	IPAWANDBG("Bus BW is %d\n", *bw_mbps);
-
 	if (bw_mbps == NULL) {
 		IPAWANERR("Bus BW is invalid\n");
 		return -EINVAL;
 	}
+
+	IPAWANDBG("Bus BW is %d\n", *bw_mbps);
 
 	ret = ipa3_wwan_set_modem_perf_profile(*bw_mbps);
 	if (ret)

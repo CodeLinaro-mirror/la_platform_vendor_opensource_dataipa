@@ -579,7 +579,7 @@ static int ipa_create_ap_smmu_mapping_pa(phys_addr_t pa, size_t len,
 		bool device, unsigned long *iova, enum ipa_smmu_cb_type cb_type)
 {
 	struct ipa_smmu_cb_ctx *cb = NULL;
-	unsigned long va = roundup(cb->next_addr, PAGE_SIZE);
+	unsigned long va;
 	int prot = IOMMU_READ | IOMMU_WRITE;
 	size_t true_len = roundup(len + pa - rounddown(pa, PAGE_SIZE),
 			PAGE_SIZE);
