@@ -6334,7 +6334,8 @@ static int ipa_be_eth_bh_remove_dl_catchall(int pdn_iface,
  * @is_eth_bh_downlink: true  -> install/ref the shared per-WAN DL catch-all rule
  *                               (WAN-VLAN match, DST_NAT, LAN routing table).
  *                      false -> install/ref the shared per-physical-pipe UL rule
- *                               (match-all, SRC_NAT, WAN routing table).
+ *                               (match-all, SRC_NAT, WAN routing table for v4,
+ *                               common routing table for v6).
  * @dst_ip: For downlink: pointer to the WAN VLAN tag (vlan_primary_rule.egress_vlan_tag).
  *          For uplink: ignored.
  *
@@ -6581,12 +6582,12 @@ retry:
 
 			rt_tbl_wan.ip = IPA_IP_v6;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-			strscpy(rt_tbl_wan.name, V6_WAN_ROUTE_TABLE_NAME, sizeof(rt_tbl_wan.name));
+			strscpy(rt_tbl_wan.name, V6_COMMON_ROUTE_TABLE_NAME, sizeof(rt_tbl_wan.name));
 #else
-			strlcpy(rt_tbl_wan.name, V6_WAN_ROUTE_TABLE_NAME, sizeof(rt_tbl_wan.name));
+			strlcpy(rt_tbl_wan.name, V6_COMMON_ROUTE_TABLE_NAME, sizeof(rt_tbl_wan.name));
 #endif
 			if (ipa3_get_rt_tbl(&rt_tbl_wan)) {
-				IPA_BE_ERR("Failed to get WAN v6 routing table\n");
+				IPA_BE_ERR("Failed to get uplink v6 routing table\n");
 				kfree(m_pFilteringTable);
 				retval = -EFAULT;
 				goto cleanup;
