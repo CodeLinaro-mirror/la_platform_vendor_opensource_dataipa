@@ -1893,15 +1893,29 @@ static int ipa_ipv6ct_destroy_table(
 	IPADBG("\n");
 
 #ifdef CONFIG_ECM_CONVERGENCE
-	if (ct_cache_ptr->ipa_desc->ver >= IPA_HW_v7_0) {
-		ipa_ct_destroy_counter_idr(ct_table);
-	}
 	ret = ipa_mem_descriptor_delete(&ct_table->mem_desc);
 #else
 	ret = ipa_mem_descriptor_delete(&ct_table->mem_desc, ct_cache_ptr->ipa_desc->fd);
 #endif
-	if (ret)
+	if (ret) {
+#ifdef CONFIG_ECM_CONVERGENCE
+		/*
+		 * ipa_mem_descriptor_delete() invalidates the descriptor before
+		 * issuing the delete. Restore it so the table handle remains
+		 * retryable when the delete command fails.
+		 */
+		ct_table->mem_desc.valid = TRUE;
+#endif
 		IPAERR("unable to delete IPV6CT descriptor\n");
+#ifdef CONFIG_ECM_CONVERGENCE
+		return ret;
+#endif
+	}
+
+#ifdef CONFIG_ECM_CONVERGENCE
+	if (ct_cache_ptr->ipa_desc->ver >= IPA_HW_v7_0)
+		ipa_ct_destroy_counter_idr(ct_table);
+#endif
 
 	memset(ct_table, 0, sizeof(*ct_table));
 

@@ -3981,15 +3981,18 @@ destroy_init_pyld:
 	return ret;
 }
 
-int ipa_get_nat_ct_stats(u16 counter_index,
-	struct ipahal_stats_nat_ct *out)
+int ipa_get_nat_ct_stats_range(u16 start_index, u16 end_index,
+	struct ipahal_stats_nat_ct *out, u16 out_count)
 {
 	struct ipahal_stats_get_offset_nat_ct get_offset = { 0 };
 	struct ipahal_stats_offset offset = { 0 };
+	struct ipahal_stats_offset end_offset = { 0 };
 	struct ipahal_imm_cmd_dma_shared_mem cmd = { 0 };
 	struct ipahal_imm_cmd_pyld *cmd_pyld[2] = {0};
 	struct ipa_mem_buffer mem;
 	struct ipa3_desc desc[2] = { {0} };
+	u32 stats_count;
+	u32 stats_idx;
 	int ret;
 	int num_cmd = 0;
 	int i;
@@ -4005,8 +4008,16 @@ int ipa_get_nat_ct_stats(u16 counter_index,
 		return -EPERM;
 	}
 
-	get_offset.counter_index = counter_index;
 	get_offset.max_counters = ipa3_ctx->hw_stats->nat_ct.init.max_counters;
+	if (start_index < 1 || start_index > end_index ||
+		end_index > get_offset.max_counters)
+		return -EINVAL;
+
+	stats_count = end_index - start_index + 1;
+	if (out_count < stats_count)
+		return -ENOSPC;
+
+	get_offset.counter_index = start_index;
 
 	ret = ipahal_stats_get_offset(IPAHAL_HW_STATS_NAT_CT, &get_offset, &offset);
 	if (ret) {
@@ -4014,7 +4025,15 @@ int ipa_get_nat_ct_stats(u16 counter_index,
 		return ret;
 	}
 
-	mem.size = offset.size;
+	get_offset.counter_index = end_index;
+	ret = ipahal_stats_get_offset(IPAHAL_HW_STATS_NAT_CT, &get_offset,
+		&end_offset);
+	if (ret) {
+		IPAERR("failed to get end offset from hal %d\n", ret);
+		return ret;
+	}
+
+	mem.size = end_offset.offset + end_offset.size - offset.offset;
 	mem.base = dma_alloc_coherent(ipa3_ctx->pdev, mem.size, &mem.phys_base, GFP_KERNEL);
 	if (!mem.base) {
 		IPAERR("fail to alloc DMA memory\n");
@@ -4063,9 +4082,14 @@ int ipa_get_nat_ct_stats(u16 counter_index,
 		goto destroy_imm;
 	}
 
-	ret = ipahal_parse_stats(IPAHAL_HW_STATS_NAT_CT, NULL, mem.base, out);
-	if (ret)
-		IPAERR("failed to parse stats\n");
+	for (stats_idx = 0; stats_idx < stats_count; stats_idx++) {
+		ret = ipahal_parse_stats(IPAHAL_HW_STATS_NAT_CT, NULL,
+			(u8 *)mem.base + stats_idx * offset.size, &out[stats_idx]);
+		if (ret) {
+			IPAERR("failed to parse stats\n");
+			break;
+		}
+	}
 
 destroy_imm:
 	for (i = 0; i < num_cmd; i++)
@@ -4073,6 +4097,12 @@ destroy_imm:
 free_dma:
 	dma_free_coherent(ipa3_ctx->pdev, mem.size, mem.base, mem.phys_base);
 	return ret;
+}
+
+int ipa_get_nat_ct_stats(u16 counter_index,
+	struct ipahal_stats_nat_ct *out)
+{
+	return ipa_get_nat_ct_stats_range(counter_index, counter_index, out, 1);
 }
 
 int ipa_set_nat_ct_stats(u16 counter_index,

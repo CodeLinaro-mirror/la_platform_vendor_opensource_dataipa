@@ -4543,6 +4543,19 @@ int ipa_reset_all_teth_stats(void);
 
 int ipa_init_nat_ct_stats(void);
 
+/*
+ * ipa_get_nat_ct_stats_range() - Read and clear a contiguous NAT/CT range.
+ * @start_index: First counter index (1-based, inclusive).
+ * @end_index: Last counter index (1-based, inclusive).
+ * @out: Array that receives one parsed statistic per counter.
+ * @out_count: Number of entries allocated in @out.
+ *
+ * out[0] corresponds to @start_index. All counters in the range are cleared
+ * by the hardware after the read.
+ */
+int ipa_get_nat_ct_stats_range(u16 start_index, u16 end_index,
+	struct ipahal_stats_nat_ct *out, u16 out_count);
+
 int ipa_get_nat_ct_stats(u16 counter_index,
 	struct ipahal_stats_nat_ct *out);
 

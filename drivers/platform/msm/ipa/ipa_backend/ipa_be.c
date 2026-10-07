@@ -4867,11 +4867,13 @@ EXPORT_SYMBOL(ipa_be_init_if);
  * backend, for example, when the module is being unloaded.
  *
  * Returns:
- * 0 on successful de-initialization.
+ * 0 on successful de-initialization, or a negative error when NAT hardware
+ * cleanup remains pending and must be retried.
  */
 int ipa_be_exit_if(void)
 {
 	struct ipa_ctx_instance_internal *ipa_be_ctx = &__ipa_be_ctx;
+	int ret = 0;
 
 	IPA_BE_DBG("ECMIPA entry ipa_be_exit_if \n");
 
@@ -4882,7 +4884,9 @@ int ipa_be_exit_if(void)
 	ipa_be_subnet_notifier_deinit();
 
 #ifdef CONFIG_ECM_CONVERGENCE
-	ipa_be_nat_mgmt_exit();
+	ret = ipa_be_nat_mgmt_exit();
+	if (ret)
+		IPA_BE_ERR("NAT management cleanup incomplete: %d\n", ret);
 #else
 	IPA_BE_DBG("NAT support disabled - skipping ipa_be_nat_mgmt_exit\n");
 #endif
@@ -4912,7 +4916,7 @@ int ipa_be_exit_if(void)
 	ipa_be_subnet_notifier_cleanup();
 
 	IPA_BE_DBG("ECMIPA exit ipa_be_exit_if \n");
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL(ipa_be_exit_if);
 

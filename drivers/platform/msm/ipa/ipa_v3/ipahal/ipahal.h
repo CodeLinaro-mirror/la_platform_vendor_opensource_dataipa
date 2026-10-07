@@ -406,7 +406,7 @@ struct ipahal_imm_cmd_register_read {
  * struct ipahal_imm_cmd_dma_shared_mem - DMA_SHARED_MEM cmd payload
  * Perform mem copy into or out of the SW area of IPA local mem
  * @system_addr: Address in system memory
- * @size: Size in bytes of data to copy. Expected size is up to 2K bytes
+ * @size: Size in bytes of data to copy
  * @local_addr: Address in IPA local memory
  * @clear_after_read: Clear local memory at the end of a read operation allows
  *  atomic read and clear if HPS is clear. Ignore for writes.
