@@ -837,6 +837,8 @@ static int ipa3_qmi_init_modem_send_sync_msg(void)
 		IPA_MEM_PART(stats_fnr_ofst);
 	IPAWANDBG("LAN Stats enabled: %d\n", ipa3_ctx->lan_stats_enabled);
 	if (!ipa3_ctx->lan_stats_enabled) {
+		/* When LAN stats disabled: configure and use the same filter
+		 * and route base address. */
 		req.hw_filter_stats_info.hw_filter_stats_size =
 			IPA_Q6_FNR_MAX_STATS_SIZE;
 		req.hw_filter_stats_info.hw_filter_stats_start_index =
@@ -844,6 +846,9 @@ static int ipa3_qmi_init_modem_send_sync_msg(void)
 		req.hw_filter_stats_info.hw_filter_stats_end_index =
 			IPA_Q6_FNR_MAX_END_IDX;
 	} else {
+		/* When LAN stats enabled: provide route base address to Q6 instead of filter base */
+		req.hw_filter_stats_info.hw_filter_stats_start_addr =
+			IPA_MEM_PART(stats_fnr_ofst) + IPA_MEM_PART(stats_rt_v4_ofst);
 		req.hw_filter_stats_info.hw_filter_stats_size =
 			IPA_Q6_FNR_STATS_SIZE;
 		req.hw_filter_stats_info.hw_filter_stats_start_index =
@@ -851,6 +856,14 @@ static int ipa3_qmi_init_modem_send_sync_msg(void)
 		req.hw_filter_stats_info.hw_filter_stats_end_index =
 			IPA_Q6_FNR_END_IDX;
 	}
+
+	IPAERR("QMI to Q6: lan_stats_enabled=%d hw_filter_stats_start_addr=0x%x\n",
+		ipa3_ctx->lan_stats_enabled,
+		req.hw_filter_stats_info.hw_filter_stats_start_addr);
+	IPAERR("QMI to Q6: hw_filter_stats_size=%u start_index=%u end_index=%u\n",
+		req.hw_filter_stats_info.hw_filter_stats_size,
+		req.hw_filter_stats_info.hw_filter_stats_start_index,
+		req.hw_filter_stats_info.hw_filter_stats_end_index);
 
 	/* Filter id start id information*/
 	req.filter_start_id_valid = 1;

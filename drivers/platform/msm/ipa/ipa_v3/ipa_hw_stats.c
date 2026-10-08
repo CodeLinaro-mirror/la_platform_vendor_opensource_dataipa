@@ -1962,13 +1962,22 @@ int ipa_init_flt_rt_stats(void)
 	smem_ofst = IPA_MEM_PART(stats_fnr_ofst);
 	smem_size = IPA_MEM_PART(stats_fnr_size);
 
-	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0 && !ipa3_ctx->ipa_config_is_auto) {
+	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0 && !ipa3_ctx->ipa_config_is_auto &&
+	    ipa3_ctx->lan_stats_enabled) {
 		smem_flt_v4_ofst = IPA_MEM_PART(stats_flt_v4_ofst);
 		smem_flt_v6_ofst = IPA_MEM_PART(stats_flt_v6_ofst);
 
 		smem_rt_v4_ofst = IPA_MEM_PART(stats_rt_v4_ofst);
 		smem_rt_v6_ofst = IPA_MEM_PART(stats_rt_v6_ofst);
 	}
+
+	IPAERR("FNR stats offsets: fnr_ofst=0x%x fnr_size=0x%x\n",
+		smem_ofst, smem_size);
+	IPAERR("FNR stats offsets: flt_v4=0x%x flt_v6=0x%x rt_v4=0x%x rt_v6=0x%x\n",
+		smem_flt_v4_ofst, smem_flt_v6_ofst, smem_rt_v4_ofst, smem_rt_v6_ofst);
+	IPAERR("FNR stats offsets: hw_type=%d is_auto=%d lan_stats_enabled=%d\n",
+		ipa3_ctx->ipa_hw_type, ipa3_ctx->ipa_config_is_auto,
+		ipa3_ctx->lan_stats_enabled);
 
 	pyld = ipahal_stats_generate_init_pyld(IPAHAL_HW_STATS_FNR,
 		(void *)(uintptr_t)(GET_MAX_FLT_RT_CNT_INDEX()), false);

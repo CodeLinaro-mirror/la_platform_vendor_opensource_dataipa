@@ -11266,6 +11266,8 @@ ssize_t ipa3_update_config(const char *buff)
 			/* Enable lan stats. */
 			ipa3_ctx->lan_stats_enabled = true;
 			IPADBG("Lan stats enabled: %d\n", ipa3_ctx->lan_stats_enabled);
+			IPAERR("lan_stats_enabled set to true: hw_type=%d is_auto=%d\n",
+				ipa3_ctx->ipa_hw_type, ipa3_ctx->ipa_config_is_auto);
 		}
 		if (strnstr(dbg_buff, "pppoe_qos", strlen(dbg_buff))) {
 			ipa3_ctx->ipa_config_pppoe_mode = IPA_PPPOE_QOS;
