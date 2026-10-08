@@ -73,6 +73,7 @@ struct ipa_be_wan_catchall_state {
 	bool deleting;
 	bool installing;
 	uint32_t rt_hdl;
+	int hdr_hdl;		/* WAN L2 header, valid while installed */
 	uint32_t refcount;
 };
 static LIST_HEAD(ipa_be_wan_catchall_list);
@@ -146,9 +147,10 @@ int ipa_be_wan_catchall_acquire(int pdn_iface, enum ipa_ip_type ip)
 }
 
 void ipa_be_wan_catchall_install_done(int pdn_iface, enum ipa_ip_type ip,
-				      uint32_t rt_hdl)
+				      uint32_t rt_hdl, int hdr_hdl)
 {
 	struct ipa_be_wan_catchall_state *entry;
+	bool installed = false;
 
 	if (ip != IPA_IP_v4 && ip != IPA_IP_v6)
 		return;
@@ -157,12 +159,54 @@ void ipa_be_wan_catchall_install_done(int pdn_iface, enum ipa_ip_type ip,
 	entry = ipa_be_wan_catchall_find(pdn_iface, ip);
 	if (entry) {
 		entry->rt_hdl     = rt_hdl;
+		entry->hdr_hdl    = hdr_hdl;
 		entry->installed  = true;
 		entry->refcount   = 1;
 		entry->installing = false;
+		installed = true;
 	}
 	mutex_unlock(&ipa_be_wan_catchall_lock);
 	wake_up_all(&ipa_be_wan_catchall_wq);
+
+	/* Uplink QoS filters waiting for this backhaul can install now. */
+	if (installed)
+		ipa_be_qos_ul_backhaul_up(pdn_iface, ip);
+}
+
+int ipa_be_wan_catchall_get_active(enum ipa_ip_type ip,
+				   struct ipa_be_wan_bh *out, int max)
+{
+	struct ipa_be_wan_catchall_state *entry;
+	int n = 0;
+
+	mutex_lock(&ipa_be_wan_catchall_lock);
+	list_for_each_entry(entry, &ipa_be_wan_catchall_list, node) {
+		if (n >= max)
+			break;
+		if (entry->ip != ip || !entry->installed || entry->deleting)
+			continue;
+		out[n].pdn_iface = entry->pdn_iface;
+		out[n].hdr_hdl   = entry->hdr_hdl;
+		n++;
+	}
+	mutex_unlock(&ipa_be_wan_catchall_lock);
+	return n;
+}
+
+bool ipa_be_wan_catchall_get_hdr(int pdn_iface, enum ipa_ip_type ip,
+				 int *hdr_hdl)
+{
+	struct ipa_be_wan_catchall_state *entry;
+	bool found = false;
+
+	mutex_lock(&ipa_be_wan_catchall_lock);
+	entry = ipa_be_wan_catchall_find(pdn_iface, ip);
+	if (entry && entry->installed && !entry->deleting) {
+		*hdr_hdl = entry->hdr_hdl;
+		found = true;
+	}
+	mutex_unlock(&ipa_be_wan_catchall_lock);
+	return found;
 }
 
 void ipa_be_wan_catchall_install_failed(int pdn_iface, enum ipa_ip_type ip)
@@ -215,6 +259,9 @@ int ipa_be_wan_catchall_release(int pdn_iface, enum ipa_ip_type ip)
 	mutex_unlock(&ipa_be_wan_catchall_lock);
 
 	if (do_delete) {
+		/* Uplink QoS rules sit on this backhaul's header and table;
+		 * remove them first. */
+		ipa_be_qos_ul_backhaul_down(pdn_iface, ip);
 		/* HW delete is conditional on rt_hdl; state clear and wake are not —
 		 * skipping them would permanently block any waiting acquirer. */
 		if (rt_hdl)
@@ -2991,7 +3038,7 @@ int ipa_ipv4_eth_backhaul_add_route_rule(
 
 		if (is_wan_catchall) {
 			/* Table-level catch-all: do NOT pollute per-WAN-IP mapping */
-			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v4, (uint32_t)rt_hdl);
+			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v4, (uint32_t)rt_hdl, hdr_hdl);
 		} else {
 			ipa_be_update_lan_info_from_rule(&v4_msg, rt_hdl, proc_ctx_hdl, lan2lan, hdr_hdl, !is_ret, proc_ctx_name,
 							 temp_intf.name, (uint32_t)intf_num);
@@ -3201,7 +3248,7 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 
 		if (is_wan_catchall) {
 			/* Table-level catch-all: do NOT pollute per-WAN-IP mapping */
-			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v6, (uint32_t)rt_hdl);
+			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v6, (uint32_t)rt_hdl, hdr_hdl);
 		} else {
 			ipa_be_update_lan_v6_info_from_rule(&v6_msg, rt_hdl, proc_ctx_hdl, lan2lan, hdr_hdl, !is_ret, proc_ctx_name,
 							    temp_intf.name, (uint32_t)intf_num);

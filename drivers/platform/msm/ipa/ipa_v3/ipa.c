@@ -1755,22 +1755,7 @@ ipa3_find_duplicate_qos_config(struct ipa_ioc_qos_config *qos_param)
 	struct ipa3_qos_config_node *node;
 
 	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
-		if (node->config.traffic_class == qos_param->traffic_class &&
-			node->config.flt_cat == qos_param->flt_cat &&
-			node->config.ip_type == qos_param->ip_type &&
-			node->config.src_ip_addr == qos_param->src_ip_addr &&
-			node->config.dst_ip_addr == qos_param->dst_ip_addr &&
-			node->config.src_port_start == qos_param->src_port_start &&
-			node->config.src_port_end == qos_param->src_port_end &&
-			node->config.dst_port_start == qos_param->dst_port_start &&
-			node->config.dst_port_end == qos_param->dst_port_end &&
-			node->config.protocol == qos_param->protocol &&
-			node->config.dscp == qos_param->dscp &&
-			node->config.pcp == qos_param->pcp &&
-			!memcmp(node->config.src_v6_ip_addr, qos_param->src_v6_ip_addr, sizeof(qos_param->src_v6_ip_addr)) &&
-			!memcmp(node->config.dst_v6_ip_addr, qos_param->dst_v6_ip_addr, sizeof(qos_param->dst_v6_ip_addr)) &&
-			!memcmp(node->config.dst_mac_addr, qos_param->dst_mac_addr, sizeof(qos_param->dst_mac_addr)) &&
-			!memcmp(node->config.src_mac_addr, qos_param->src_mac_addr, sizeof(qos_param->src_mac_addr)))
+		if (ipa3_qos_config_spec_equal(&node->config, qos_param))
 			return node;
 	}
 	return NULL;
@@ -1878,22 +1863,8 @@ static int ipa3_delete_qos_params(struct ipa_ioc_qos_config *qos_param)
 			match = (node->qos_id == qos_param->qos_rule_hdl);
 		} else {
 			/* Field-based delete */
-			match = (node->config.traffic_class == qos_param->traffic_class &&
-				node->config.flt_cat == qos_param->flt_cat &&
-				node->config.ip_type == qos_param->ip_type &&
-				node->config.src_ip_addr == qos_param->src_ip_addr &&
-				node->config.dst_ip_addr == qos_param->dst_ip_addr &&
-				node->config.src_port_start == qos_param->src_port_start &&
-				node->config.src_port_end == qos_param->src_port_end &&
-				node->config.dst_port_start == qos_param->dst_port_start &&
-				node->config.dst_port_end == qos_param->dst_port_end &&
-				node->config.protocol == qos_param->protocol &&
-				node->config.dscp == qos_param->dscp &&
-				node->config.pcp == qos_param->pcp &&
-				!memcmp(node->config.src_v6_ip_addr, qos_param->src_v6_ip_addr, sizeof(qos_param->src_v6_ip_addr)) &&
-				!memcmp(node->config.dst_v6_ip_addr, qos_param->dst_v6_ip_addr, sizeof(qos_param->dst_v6_ip_addr)) &&
-				!memcmp(node->config.dst_mac_addr, qos_param->dst_mac_addr, sizeof(qos_param->dst_mac_addr)) &&
-				!memcmp(node->config.src_mac_addr, qos_param->src_mac_addr, sizeof(qos_param->src_mac_addr)));
+			match = ipa3_qos_config_spec_equal(&node->config,
+							   qos_param);
 		}
 
 		if (match) {

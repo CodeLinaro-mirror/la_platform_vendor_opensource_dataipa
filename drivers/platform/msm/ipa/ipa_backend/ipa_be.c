@@ -1382,6 +1382,8 @@ void ipa_be_qos_discard_rules(const struct ipa3_qos_hw_rule *rules, uint16_t n)
 	}
 }
 
+static void ipa_be_qos_ul_sync(enum ipa_ip_type ip);
+
 static void ipa_be_check_and_install_qos_for_new_rule(
 	uint8_t *flow_mac, int flow_vlan,
 	uint8_t *return_mac, int return_vlan,
@@ -1492,6 +1494,8 @@ static void ipa_be_check_and_install_qos_for_new_rule(
 		bool flow_gated = false;
 
 		qos_cfg = &qos_node->config;
+		if (qos_cfg->dir)
+			continue;
 		flow_match = false;
 		return_match = false;
 
@@ -2028,6 +2032,8 @@ static void ipa_be_delete_qos_rules_for_connection(
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry(qos_node, &ipa3_ctx->qos_config_list, list) {
 		qos_cfg = &qos_node->config;
+		if (qos_cfg->dir)
+			continue;
 		if (!memcmp(qos_cfg->dst_mac_addr, null_mac, IPA_MAC_ADDR_SIZE))
 			continue;
 		if (!qos_cfg->qos_rule_hdl)
@@ -2073,6 +2079,8 @@ static void ipa_be_delete_ip_keyed_qos_rules_v4(__be32 flow_ip)
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry(qos_node, &ipa3_ctx->qos_config_list, list) {
 		qos_cfg = &qos_node->config;
+		if (qos_cfg->dir)
+			continue;
 		if (memcmp(qos_cfg->dst_mac_addr, null_mac, IPA_MAC_ADDR_SIZE))
 			continue;
 		if (qos_cfg->ip_type != IPA_IP_v4 || !qos_cfg->dst_ip_addr)
@@ -2126,6 +2134,8 @@ static void ipa_be_delete_ip_keyed_qos_rules_v6(const __be32 *flow_ip)
 		bool flow_match = true;
 
 		qos_cfg = &qos_node->config;
+		if (qos_cfg->dir)
+			continue;
 		if (memcmp(qos_cfg->dst_mac_addr, null_mac, IPA_MAC_ADDR_SIZE))
 			continue;
 		if (qos_cfg->ip_type != IPA_IP_v6 ||
@@ -2176,6 +2186,8 @@ static void ipa_be_delete_qos_catch_all_rules(void)
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry(qos_node, &ipa3_ctx->qos_config_list, list) {
 		qos_cfg = &qos_node->config;
+		if (qos_cfg->dir)
+			continue;
 		if (memcmp(qos_cfg->dst_mac_addr, null_mac, IPA_MAC_ADDR_SIZE))
 			continue;
 		if (qos_cfg->dst_ip_addr)
@@ -2254,26 +2266,7 @@ static bool ipa_be_qos_node_matches_delete(
 	if (q->qos_rule_hdl)
 		return node->qos_id == q->qos_rule_hdl;
 
-	return node->config.traffic_class == q->traffic_class &&
-	       node->config.flt_cat       == q->flt_cat &&
-	       node->config.ip_type       == q->ip_type &&
-	       node->config.src_ip_addr   == q->src_ip_addr &&
-	       node->config.dst_ip_addr   == q->dst_ip_addr &&
-	       node->config.src_port_start == q->src_port_start &&
-	       node->config.src_port_end   == q->src_port_end &&
-	       node->config.dst_port_start == q->dst_port_start &&
-	       node->config.dst_port_end   == q->dst_port_end &&
-	       node->config.protocol == q->protocol &&
-	       node->config.dscp     == q->dscp &&
-	       node->config.pcp      == q->pcp &&
-	       !memcmp(node->config.src_v6_ip_addr, q->src_v6_ip_addr,
-		       sizeof(q->src_v6_ip_addr)) &&
-	       !memcmp(node->config.dst_v6_ip_addr, q->dst_v6_ip_addr,
-		       sizeof(q->dst_v6_ip_addr)) &&
-	       !memcmp(node->config.dst_mac_addr, q->dst_mac_addr,
-		       sizeof(q->dst_mac_addr)) &&
-	       !memcmp(node->config.src_mac_addr, q->src_mac_addr,
-		       sizeof(q->src_mac_addr));
+	return ipa3_qos_config_spec_equal(&node->config, q);
 }
 
 int ipa_be_delete_qos_route_rule(struct ipa_ioc_qos_config *qos_param)
@@ -2499,7 +2492,8 @@ static bool ipa_be_qos_rehome_match(const struct ipa3_qos_config_node *node,
 	static const uint32_t null_v6[4] = {0};
 	const struct ipa_ioc_qos_config *cfg = &node->config;
 
-	if (cfg->ip_type != (uint8_t)ip || node->num_rules != 1)
+	/* Uplink rules never fall back to the BE pipe; ul_sync owns them. */
+	if (cfg->dir || cfg->ip_type != (uint8_t)ip || node->num_rules != 1)
 		return false;
 	if (strncmp(cfg->dev_name, dev_name, sizeof(cfg->dev_name)))
 		return false;
@@ -2679,6 +2673,9 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 
 	rehome_ret = ipa_be_qos_rehome_tc_rules(dev_name, ip, added_tcs);
 
+	/* Uplink filters may now have a pipe for their class. */
+	ipa_be_qos_ul_sync(ip);
+
 	/* First pass: count matching rules to allocate exactly what's needed. */
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
@@ -2686,6 +2683,8 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 			continue;
 		if (strncmp(node->config.dev_name, dev_name,
 			    sizeof(node->config.dev_name)))
+			continue;
+		if (node->config.dir)
 			continue;
 		if (!(added_tcs & (1U << node->config.traffic_class)))
 			continue;
@@ -2711,6 +2710,8 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 			continue;
 		if (strncmp(node->config.dev_name, dev_name,
 			    sizeof(node->config.dev_name)))
+			continue;
+		if (node->config.dir)
 			continue;
 		if (!(added_tcs & (1U << node->config.traffic_class)))
 			continue;
@@ -5175,10 +5176,11 @@ static int ipa_be_qos_install_one_rule(
 	const uint8_t *dst_mac_addr)
 {
 	int retval = 0;
-	struct ipa_ioc_add_rt_rule *rt_rule;
-	struct ipa_rt_rule_add *rt_rule_entry;
+	struct ipa_ioc_add_rt_rule_v2 *rt_rule;
+	struct ipa_rt_rule_add_v2 *rt_rule_entry;
 	int proc_ctx_hdl = 0;
 	int hdr_hdl = 0;
+	const char *tbl_name;
 	int i;
 
 	if (client_hdr_hdl > 0)
@@ -5205,38 +5207,42 @@ static int ipa_be_qos_install_one_rule(
 			   qos_param->dscp_mark_val, client_hdr_hdl);
 	}
 
-	rt_rule = kzalloc(sizeof(struct ipa_ioc_add_rt_rule) +
-			  sizeof(struct ipa_rt_rule_add), GFP_KERNEL);
+	rt_rule = kzalloc(sizeof(*rt_rule), GFP_KERNEL);
 	if (!rt_rule) {
 		IPA_BE_ERR("Failed to allocate rt_rule\n");
+		return -ENOMEM;
+	}
+	rt_rule->rules = (uintptr_t)kzalloc(sizeof(struct ipa_rt_rule_add_v2),
+					    GFP_KERNEL);
+	if (!rt_rule->rules) {
+		IPA_BE_ERR("Failed to allocate rt_rule entry\n");
+		kfree(rt_rule);
 		return -ENOMEM;
 	}
 
 	rt_rule->commit = true;
 	rt_rule->num_rules = 1;
+	rt_rule->rule_add_size = sizeof(struct ipa_rt_rule_add_v2);
 	rt_rule->ip = (enum ipa_ip_type)qos_param->ip_type;
 
-	if (qos_param->ip_type == IPA_IP_v4) {
+	/* The table the matching filter looks up. Downlink: COMRTBLLANv4 /
+	 * WANRTBLv6 (nothing routes DL traffic to COMRTBLv6, so a DL rule there
+	 * is unreachable, same bug as bec260bd9). Uplink over eth backhaul:
+	 * WANRTBLv4 / COMRTBLv6. */
+	if (qos_param->ip_type == IPA_IP_v4)
+		tbl_name = qos_param->dir ? V4_WAN_ROUTE_TABLE_NAME :
+					    V4_LAN_ROUTE_TABLE_NAME;
+	else
+		tbl_name = qos_param->dir ? V6_COMMON_ROUTE_TABLE_NAME :
+					    V6_WAN_ROUTE_TABLE_NAME;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-		strscpy(rt_rule->rt_tbl_name, V4_LAN_ROUTE_TABLE_NAME,
-			sizeof(rt_rule->rt_tbl_name));
+	strscpy(rt_rule->rt_tbl_name, tbl_name, sizeof(rt_rule->rt_tbl_name));
 #else
-		strlcpy(rt_rule->rt_tbl_name, V4_LAN_ROUTE_TABLE_NAME,
-			sizeof(rt_rule->rt_tbl_name));
+	strlcpy(rt_rule->rt_tbl_name, tbl_name, sizeof(rt_rule->rt_tbl_name));
 #endif
-	} else {
-		/* Use WANRTBLv6, not COMRTBLv6 -- nothing routes DL traffic to COMRTBLv6, so a QoS rule there is unreachable (same bug as bec260bd9). */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-		strscpy(rt_rule->rt_tbl_name, V6_WAN_ROUTE_TABLE_NAME,
-			sizeof(rt_rule->rt_tbl_name));
-#else
-		strlcpy(rt_rule->rt_tbl_name, V6_WAN_ROUTE_TABLE_NAME,
-			sizeof(rt_rule->rt_tbl_name));
-#endif
-	}
 	rt_rule->rt_tbl_name[IPA_RESOURCE_NAME_MAX - 1] = '\0';
 
-	rt_rule_entry = &rt_rule->rules[0];
+	rt_rule_entry = &((struct ipa_rt_rule_add_v2 *)(uintptr_t)rt_rule->rules)[0];
 	rt_rule_entry->at_rear = false;
 	/*
 	 * Categorize as a QoS rule so it always sorts ahead of the client's
@@ -5282,11 +5288,29 @@ static int ipa_be_qos_install_one_rule(
 		rt_rule_entry->rule.hdr_hdl = hdr_hdl;
 
 	if (qos_param->ip_type == IPA_IP_v4) {
-		/* Client IP is always set as dst_addr to uniquely scope the rule
-		 * per client and prevent header collisions (mirrors IPACM logic). */
-		rt_rule_entry->rule.attrib.attrib_mask |= IPA_FLT_DST_ADDR;
-		rt_rule_entry->rule.attrib.u.v4.dst_addr = ntohl(client_addr[0]);
-		rt_rule_entry->rule.attrib.u.v4.dst_addr_mask = 0xFFFFFFFF;
+		if (qos_param->dir) {
+			/* Uplink is not per client: match the filter's own
+			 * destination, if it names one. */
+			if (qos_param->dst_ip_addr) {
+				rt_rule_entry->rule.attrib.attrib_mask |=
+					IPA_FLT_DST_ADDR;
+				rt_rule_entry->rule.attrib.u.v4.dst_addr =
+					qos_param->dst_ip_addr;
+				rt_rule_entry->rule.attrib.u.v4.dst_addr_mask =
+					qos_param->dst_subnet ?
+					qos_param->dst_subnet : 0xFFFFFFFF;
+			}
+		} else {
+			/* Client IP is always set as dst_addr to uniquely scope
+			 * the rule per client and prevent header collisions
+			 * (mirrors IPACM logic). */
+			rt_rule_entry->rule.attrib.attrib_mask |=
+				IPA_FLT_DST_ADDR;
+			rt_rule_entry->rule.attrib.u.v4.dst_addr =
+				ntohl(client_addr[0]);
+			rt_rule_entry->rule.attrib.u.v4.dst_addr_mask =
+				0xFFFFFFFF;
+		}
 
 		if (qos_param->src_ip_addr) {
 			rt_rule_entry->rule.attrib.attrib_mask |= IPA_FLT_SRC_ADDR;
@@ -5312,12 +5336,34 @@ static int ipa_be_qos_install_one_rule(
 		}
 
 	} else { /* IPA_IP_v6 */
-		/* Always set client's IPv6 addr as dst_addr. */
-		rt_rule_entry->rule.attrib.attrib_mask |= IPA_FLT_DST_ADDR;
-		for (i = 0; i < 4; i++) {
-			rt_rule_entry->rule.attrib.u.v6.dst_addr[i] =
-				ntohl(client_addr[i]);
-			rt_rule_entry->rule.attrib.u.v6.dst_addr_mask[i] = 0xFFFFFFFF;
+		if (qos_param->dir) {
+			/* Uplink is not per client: match the filter's own
+			 * destination, if it names one. */
+			if (qos_param->dst_v6_ip_addr[0] ||
+			    qos_param->dst_v6_ip_addr[1] ||
+			    qos_param->dst_v6_ip_addr[2] ||
+			    qos_param->dst_v6_ip_addr[3]) {
+				rt_rule_entry->rule.attrib.attrib_mask |=
+					IPA_FLT_DST_ADDR;
+				for (i = 0; i < 4; i++) {
+					rt_rule_entry->rule.attrib.u.v6.dst_addr[i] =
+						qos_param->dst_v6_ip_addr[i];
+					rt_rule_entry->rule.attrib.u.v6.dst_addr_mask[i] =
+						qos_param->dst_v6_ip_subnet[i] ?
+						qos_param->dst_v6_ip_subnet[i] :
+						0xFFFFFFFF;
+				}
+			}
+		} else {
+			/* Always set client's IPv6 addr as dst_addr. */
+			rt_rule_entry->rule.attrib.attrib_mask |=
+				IPA_FLT_DST_ADDR;
+			for (i = 0; i < 4; i++) {
+				rt_rule_entry->rule.attrib.u.v6.dst_addr[i] =
+					ntohl(client_addr[i]);
+				rt_rule_entry->rule.attrib.u.v6.dst_addr_mask[i] =
+					0xFFFFFFFF;
+			}
 		}
 
 		if (qos_param->src_v6_ip_addr[0] || qos_param->src_v6_ip_addr[1] ||
@@ -5347,6 +5393,13 @@ static int ipa_be_qos_install_one_rule(
 			rt_rule_entry->rule.hashable = true;
 		}
 	}
+
+	/* An uplink rule routes the packet itself, like the peer rule it
+	 * outranks. IPv6 link-local is excluded, as for the lan2wan rules. */
+	if (qos_param->dir &&
+	    !(qos_param->ip_type == IPA_IP_v6 &&
+	      ipa_be_v6_dst_is_link_local(rt_rule_entry->rule.attrib.u.v6.dst_addr)))
+		rt_rule_entry->rule.ttl_update = 1;
 
 	if (qos_param->src_port_start) {
 		if (!qos_param->src_port_end ||
@@ -5462,12 +5515,11 @@ static int ipa_be_qos_install_one_rule(
 
 	/* Share IPA_SHARED_RT_RULE_ID across all client route rules instead of
 	 * auto-allocating one each. */
-	if (ipa3_add_rt_rule_with_id((struct ipa_ioc_add_rt_rule *)rt_rule,
-				     true, IPA_SHARED_RT_RULE_ID)) {
+	if (ipa3_add_rt_rule_v2_with_id(rt_rule, true, IPA_SHARED_RT_RULE_ID)) {
 		IPA_BE_ERR("QoS route rule add failed for %s\n", qos_param->dev_name);
 		retval = -EFAULT;
 	} else {
-		qos_param->qos_rule_hdl = rt_rule->rules[0].rt_rule_hdl;
+		qos_param->qos_rule_hdl = rt_rule_entry->rt_rule_hdl;
 		qos_param->proc_ctx_hdl = proc_ctx_hdl;
 		IPA_BE_DBG("QoS route rule installed, hdl: %d\n", qos_param->qos_rule_hdl);
 		/* Keyed on the pipe's own interface: dev_name is not trusted. */
@@ -5492,6 +5544,7 @@ static int ipa_be_qos_install_one_rule(
 				   proc_ctx_hdl);
 	}
 
+	kfree((void *)(uintptr_t)rt_rule->rules);
 	kfree(rt_rule);
 	return retval;
 }
@@ -5703,9 +5756,10 @@ int ipa_be_install_qos_route_rule(struct ipa_ioc_qos_config *qos_param,
 		return -EINVAL;
 	}
 
-	/* UL QoS rules are not supported on IPA in the ECM path. */
+	/* Downlink only: uplink filters have their own per-backhaul install
+	 * (ipa_be_qos_ul_install_at_add / ipa_be_qos_ul_backhaul_up). */
 	if (qos_param->dir != 0) {
-		IPAERR("UL QoS rule not supported on IPA\n");
+		IPAERR("Not a downlink QoS rule\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -6173,6 +6227,352 @@ cleanup:
  * their next matching flow via the per-flow trigger. */
 #define IPA_QOS_ADD_SCAN_MAX_CLIENTS 32
 
+/*
+ * Uplink QoS over an Ethernet backhaul (dir == 1): one rule per filter and WAN
+ * interface, in the table the uplink filter looks up (WANRTBLv4 / COMRTBLv6),
+ * on the WAN L2 header. Not per client and not flow-gated: a filter has its
+ * rule for as long as the backhaul's catch-all exists, and none otherwise.
+ */
+
+static void ipa_be_qos_notify_installed(uint32_t qos_id, uint32_t rule_hdl,
+					uint8_t traffic_class)
+{
+	struct ipa_qos_rule_installed_msg *evt;
+	struct ipa_msg_meta meta = {};
+
+	if (!qos_id)
+		return;
+
+	evt = kzalloc(sizeof(*evt), GFP_KERNEL);
+	if (!evt)
+		return;
+	evt->qos_id        = qos_id;
+	evt->qos_rule_hdl  = rule_hdl;
+	evt->traffic_class = traffic_class;
+	meta.msg_type = IPA_QOS_RULE_INSTALLED_EVENT;
+	meta.msg_len  = sizeof(*evt);
+	if (ipa_send_msg(&meta, evt, ipa_qos_rule_installed_evt_free))
+		kfree(evt);
+}
+
+/* Caller holds msg_qos_param_lock. */
+static bool ipa_be_qos_node_has_iface_rule(
+	const struct ipa3_qos_config_node *node, const char *iface)
+{
+	uint16_t i;
+
+	for (i = 0; i < node->num_rules; i++)
+		if (!strcmp(node->rules[i].iface, iface))
+			return true;
+	return false;
+}
+
+/* Move the rules installed on @iface into the delete batch, keeping the rest.
+ * Rules that don't fit stay for a later pass. Caller holds msg_qos_param_lock. */
+static int ipa_be_qos_take_rules_for_iface(struct ipa3_qos_config_node *node,
+					   const char *iface,
+					   struct qos_del_entry *entries,
+					   int n, int max)
+{
+	uint16_t src, kept = 0;
+
+	if (!node->num_rules)
+		return n;
+
+	for (src = 0; src < node->num_rules; src++) {
+		struct ipa3_qos_hw_rule *r = &node->rules[src];
+
+		if (strcmp(r->iface, iface) || n >= max) {
+			node->rules[kept++] = *r;
+			continue;
+		}
+		entries[n].rule_hdl	= r->rule_hdl;
+		entries[n].proc_ctx_hdl	= r->proc_ctx_hdl;
+		entries[n].ip_type	= r->ip_type;
+		strscpy(entries[n].iface, r->iface, sizeof(entries[n].iface));
+		n++;
+	}
+
+	node->num_rules = kept;
+	if (!kept) {
+		kfree(node->rules);
+		node->rules = NULL;
+	}
+	ipa_be_qos_mirror_primary(node);
+	return n;
+}
+
+/* Install @cfg on the backhaul @pdn_iface; @rec gets the rule just installed.
+ * -ENOENT means the interface has no pipe for the filter's traffic class. */
+static int ipa_be_qos_ul_install_one(const struct ipa_ioc_qos_config *cfg,
+				     int pdn_iface, int wan_hdr_hdl,
+				     struct ipa3_qos_hw_rule *rec)
+{
+	static const ip_addr_t no_client = {0};
+	struct ipa_ioc_query_intf_tx_props *tx_prop = NULL;
+	struct ipa_ioc_query_intf intf;
+	struct ipa_ioc_qos_config q = *cfg;
+	uint16_t n = 0;
+	int tx_index = 0, ret;
+
+	if (cfg->traffic_class >= IPA_MAX_TRAFFIC_CLASSES)
+		return -EINVAL;
+
+	memset(&intf, 0, sizeof(intf));
+	if (!ipa3_query_iface(pdn_iface, &intf))
+		return -ENODEV;
+
+	ret = ipa_be_qos_resolve_tx_pipe(intf.name, pdn_iface,
+					 (enum ipa_ip_type)cfg->ip_type,
+					 cfg->traffic_class,
+					 &tx_prop, &tx_index);
+	if (ret)
+		return ret;
+
+	/* No fallback to the BE pipe: that is not the class's pipe. */
+	if (!(tx_prop->tx[tx_index].tc_bmap & (1U << cfg->traffic_class))) {
+		kfree(tx_prop);
+		return -ENOENT;
+	}
+
+	q.qos_rule_hdl = 0;
+	q.proc_ctx_hdl = 0;
+	ret = ipa_be_qos_install_one_rule(&q, tx_prop, tx_index, wan_hdr_hdl,
+					  no_client, NULL, NULL);
+	if (!ret)
+		ipa_be_qos_record_rule(rec, &n, 1, no_client, &q,
+				       ipa_be_qos_retime_iface(tx_prop,
+							       tx_index));
+	kfree(tx_prop);
+	return ret;
+}
+
+/* ADD of an uplink filter: install on every backhaul that is up. With none up
+ * the filter just stays cached and installs when one comes up. */
+static int ipa_be_qos_ul_install_at_add(struct ipa_ioc_qos_config *qos_param,
+					struct ipa3_qos_hw_rule **out_rules,
+					uint16_t *out_num_rules)
+{
+	struct ipa_be_wan_bh bh[IPA_BE_MAX_WAN_BH];
+	struct ipa3_qos_hw_rule *rules;
+	uint16_t num = 0;
+	int nbh, i, ret, err = 0;
+
+	if (out_rules) {
+		*out_rules = NULL;
+		*out_num_rules = 0;
+	}
+	qos_param->qos_rule_hdl = 0;
+	qos_param->proc_ctx_hdl = 0;
+
+	nbh = ipa_be_wan_catchall_get_active(
+		(enum ipa_ip_type)qos_param->ip_type, bh, IPA_BE_MAX_WAN_BH);
+	if (nbh <= 0) {
+		IPA_BE_DBG("No eth backhaul up; uplink QoS filter installs when one is\n");
+		return 0;
+	}
+
+	rules = kcalloc(nbh, sizeof(*rules), GFP_KERNEL);
+	if (!rules)
+		return -ENOMEM;
+
+	for (i = 0; i < nbh; i++) {
+		ret = ipa_be_qos_ul_install_one(qos_param, bh[i].pdn_iface,
+						bh[i].hdr_hdl, &rules[num]);
+		if (!ret)
+			num++;
+		else if (ret != -ENOENT)
+			err = ret;
+	}
+
+	if (!num) {
+		kfree(rules);
+		return err;
+	}
+
+	qos_param->qos_rule_hdl = rules[0].rule_hdl;
+	qos_param->proc_ctx_hdl = rules[0].proc_ctx_hdl;
+	if (out_rules) {
+		*out_rules = rules;
+		*out_num_rules = num;
+	} else {
+		kfree(rules);
+	}
+	return 0;
+}
+
+/**
+ * ipa_be_qos_ul_backhaul_up - install the cached uplink filters on a backhaul
+ * @pdn_iface: the WAN interface whose catch-all is now installed
+ * @ip: IP type of that catch-all
+ *
+ * Also the retry for filters whose class had no pipe yet, so it only installs
+ * what the interface does not already have.
+ */
+void ipa_be_qos_ul_backhaul_up(int pdn_iface, enum ipa_ip_type ip)
+{
+	struct ul_task {
+		struct ipa_ioc_qos_config cfg;
+		struct ipa3_qos_hw_rule rec;
+		uint32_t qos_id;
+		bool installed;
+		bool orphaned;
+	} *tasks;
+	struct ipa3_qos_config_node *node, *iter;
+	struct ipa_ioc_query_intf intf;
+	int hdr_hdl = 0, count = 0, n = 0, i;
+
+	if (!ipa3_ctx || !ipa3_ctx->num_qos_configs)
+		return;
+	if (!ipa_be_wan_catchall_get_hdr(pdn_iface, ip, &hdr_hdl))
+		return;
+	memset(&intf, 0, sizeof(intf));
+	if (!ipa3_query_iface(pdn_iface, &intf))
+		return;
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list)
+		if (node->config.dir && node->config.ip_type == (uint8_t)ip &&
+		    !ipa_be_qos_node_has_iface_rule(node, intf.name))
+			count++;
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+	if (!count)
+		return;
+
+	tasks = kcalloc(count, sizeof(*tasks), GFP_KERNEL);
+	if (!tasks)
+		return;
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
+		if (n >= count)
+			break;
+		if (!node->config.dir || node->config.ip_type != (uint8_t)ip ||
+		    ipa_be_qos_node_has_iface_rule(node, intf.name))
+			continue;
+		tasks[n].cfg = node->config;
+		tasks[n].qos_id = node->qos_id;
+		n++;
+	}
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	for (i = 0; i < n; i++)
+		tasks[i].installed = !ipa_be_qos_ul_install_one(
+			&tasks[i].cfg, pdn_iface, hdr_hdl, &tasks[i].rec);
+
+	/* The lock was dropped for the install: the filter may be gone, or a
+	 * concurrent pass may have installed it first. */
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	for (i = 0; i < n; i++) {
+		struct ipa3_qos_hw_rule *grown;
+
+		if (!tasks[i].installed)
+			continue;
+
+		node = NULL;
+		list_for_each_entry(iter, &ipa3_ctx->qos_config_list, list) {
+			if (iter->qos_id == tasks[i].qos_id) {
+				node = iter;
+				break;
+			}
+		}
+		if (!node || ipa_be_qos_node_has_iface_rule(node, intf.name)) {
+			tasks[i].orphaned = true;
+			continue;
+		}
+
+		grown = krealloc(node->rules,
+				 (node->num_rules + 1) * sizeof(*grown),
+				 GFP_KERNEL);
+		if (!grown) {
+			tasks[i].orphaned = true;
+			continue;
+		}
+		grown[node->num_rules++] = tasks[i].rec;
+		node->rules = grown;
+		ipa_be_qos_mirror_primary(node);
+	}
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	for (i = 0; i < n; i++) {
+		if (!tasks[i].installed)
+			continue;
+
+		if (tasks[i].orphaned) {
+			struct qos_del_entry e = {
+				.rule_hdl	= tasks[i].rec.rule_hdl,
+				.proc_ctx_hdl	= tasks[i].rec.proc_ctx_hdl,
+				.ip_type	= tasks[i].rec.ip_type,
+			};
+
+			strscpy(e.iface, tasks[i].rec.iface, sizeof(e.iface));
+			ipa_be_qos_delete_hw_rule(&e);
+			continue;
+		}
+		ipa_be_qos_notify_installed(tasks[i].qos_id,
+					    tasks[i].rec.rule_hdl,
+					    tasks[i].cfg.traffic_class);
+	}
+	kfree(tasks);
+}
+
+/* A pipe's TC set changed: re-run the install on every backhaul that is up. */
+static void ipa_be_qos_ul_sync(enum ipa_ip_type ip)
+{
+	struct ipa_be_wan_bh bh[IPA_BE_MAX_WAN_BH];
+	int nbh, i;
+
+	nbh = ipa_be_wan_catchall_get_active(ip, bh, IPA_BE_MAX_WAN_BH);
+	for (i = 0; i < nbh; i++)
+		ipa_be_qos_ul_backhaul_up(bh[i].pdn_iface, ip);
+}
+
+/**
+ * ipa_be_qos_ul_backhaul_down - remove the uplink QoS rules of a backhaul
+ * @pdn_iface: the WAN interface whose catch-all is going away
+ * @ip: IP type of that catch-all
+ *
+ * The filters stay cached and install again when the backhaul returns. Must
+ * run before the backhaul's catch-all is deleted.
+ */
+void ipa_be_qos_ul_backhaul_down(int pdn_iface, enum ipa_ip_type ip)
+{
+	struct ipa3_qos_config_node *node;
+	struct qos_del_entry entries[MAX_QOS_DEL_BATCH];
+	struct ipa_ioc_query_intf intf;
+	int n, i;
+
+	if (!ipa3_ctx || !ipa3_ctx->num_qos_configs)
+		return;
+
+	memset(&intf, 0, sizeof(intf));
+	if (!ipa3_query_iface(pdn_iface, &intf)) {
+		IPA_BE_ERR("Backhaul %d gone; its uplink QoS rules stay until flush\n",
+			   pdn_iface);
+		return;
+	}
+
+	do {
+		n = 0;
+		mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+		list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
+			if (!node->config.dir ||
+			    node->config.ip_type != (uint8_t)ip)
+				continue;
+			n = ipa_be_qos_take_rules_for_iface(node, intf.name,
+							    entries, n,
+							    MAX_QOS_DEL_BATCH);
+		}
+		mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+		for (i = 0; i < n; i++) {
+			IPA_BE_DBG("Deleting uplink QoS route rule hdl %u (backhaul down)\n",
+				   entries[i].rule_hdl);
+			ipa_be_qos_delete_hw_rule(&entries[i]);
+		}
+	} while (n == MAX_QOS_DEL_BATCH);
+}
+
 /**
  * ipa_be_install_qos_route_rule_at_add - install a newly added QoS filter,
  * flow-gated for catch-all filters.
@@ -6209,6 +6609,10 @@ int ipa_be_install_qos_route_rule_at_add(struct ipa_ioc_qos_config *qos_param,
 
 	if (!qos_param)
 		return -EINVAL;
+
+	if (qos_param->dir)
+		return ipa_be_qos_ul_install_at_add(qos_param, out_rules,
+						    out_num_rules);
 
 	has_dst_ip = (qos_param->dst_ip_addr != 0) ||
 		     memcmp(qos_param->dst_v6_ip_addr, null_v6, sizeof(null_v6));

@@ -173,9 +173,21 @@ int ipa_be_update_lan_v6_info_from_rule(struct ipa_ipv6_rule_create_msg *rule_ms
 							  const char *iface_name, uint32_t iface_num);
 
 int ipa_be_wan_catchall_acquire(int pdn_iface, enum ipa_ip_type ip);
-void ipa_be_wan_catchall_install_done(int pdn_iface, enum ipa_ip_type ip, uint32_t rt_hdl);
+void ipa_be_wan_catchall_install_done(int pdn_iface, enum ipa_ip_type ip,
+				      uint32_t rt_hdl, int hdr_hdl);
 void ipa_be_wan_catchall_install_failed(int pdn_iface, enum ipa_ip_type ip);
 int ipa_be_wan_catchall_release(int pdn_iface, enum ipa_ip_type ip);
+
+/* An eth backhaul whose catch-all is installed, with its WAN L2 header. */
+#define IPA_BE_MAX_WAN_BH 4
+struct ipa_be_wan_bh {
+	int pdn_iface;
+	int hdr_hdl;
+};
+int ipa_be_wan_catchall_get_active(enum ipa_ip_type ip,
+				   struct ipa_be_wan_bh *out, int max);
+bool ipa_be_wan_catchall_get_hdr(int pdn_iface, enum ipa_ip_type ip,
+				 int *hdr_hdl);
 
 int ipa_be_delete_proc_ctx(char *name);
 int ipa_be_delete_hdr_by_handle(int hdr_hdl);

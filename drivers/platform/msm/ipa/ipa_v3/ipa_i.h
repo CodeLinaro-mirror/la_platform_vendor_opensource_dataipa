@@ -2739,6 +2739,31 @@ struct ipa3_qos_config_node {
 	uint16_t num_rules;
 };
 
+/* Do two QoS filters have the same spec? Shared by the ADD duplicate check and
+ * every field-based DELETE matcher, so they always agree on which node is meant. */
+static inline bool ipa3_qos_config_spec_equal(const struct ipa_ioc_qos_config *a,
+					      const struct ipa_ioc_qos_config *b)
+{
+	return a->traffic_class  == b->traffic_class &&
+	       a->dir            == b->dir &&
+	       a->flt_cat        == b->flt_cat &&
+	       a->ip_type        == b->ip_type &&
+	       a->src_ip_addr    == b->src_ip_addr &&
+	       a->dst_ip_addr    == b->dst_ip_addr &&
+	       a->src_port_start == b->src_port_start &&
+	       a->src_port_end   == b->src_port_end &&
+	       a->dst_port_start == b->dst_port_start &&
+	       a->dst_port_end   == b->dst_port_end &&
+	       a->protocol       == b->protocol &&
+	       a->dscp           == b->dscp &&
+	       a->dscp_mark_val  == b->dscp_mark_val &&
+	       a->pcp            == b->pcp &&
+	       !memcmp(a->src_v6_ip_addr, b->src_v6_ip_addr, sizeof(a->src_v6_ip_addr)) &&
+	       !memcmp(a->dst_v6_ip_addr, b->dst_v6_ip_addr, sizeof(a->dst_v6_ip_addr)) &&
+	       !memcmp(a->dst_mac_addr, b->dst_mac_addr, sizeof(a->dst_mac_addr)) &&
+	       !memcmp(a->src_mac_addr, b->src_mac_addr, sizeof(a->src_mac_addr));
+}
+
 struct ipa_ep_flt_data {
 	u32 count;
 	struct ipa3_flt_entry *rules;

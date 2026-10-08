@@ -237,6 +237,8 @@ int ipa_be_install_qos_route_rule_at_add(struct ipa_ioc_qos_config *qos_param,
 					 uint16_t *out_num_rules);
 int ipa_be_delete_qos_route_rule(struct ipa_ioc_qos_config *qos_param);
 void ipa_be_qos_discard_rules(const struct ipa3_qos_hw_rule *rules, uint16_t n);
+void ipa_be_qos_ul_backhaul_up(int pdn_iface, enum ipa_ip_type ip);
+void ipa_be_qos_ul_backhaul_down(int pdn_iface, enum ipa_ip_type ip);
 void ipa_be_flush_qos_route_rules(void);
 void ipa_be_cleanup_tc_bitmap_rules(const char *dev_name,
 				    enum ipa_ip_type ip,
