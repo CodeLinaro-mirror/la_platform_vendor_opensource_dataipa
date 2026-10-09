@@ -555,13 +555,14 @@ static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_tethering_v7_0(
 			u32 pair_bytes = 0;
 			u32 pair_count = 0;
 
-			hdr->dst_mask_31_0 =
-			    (u32)(((u64)in->cons_bitmask[i][0] >> IPAHAL_PRODUCER_PIPE_NUM) |
-			    ((u64)in->cons_bitmask[i][1] <<
-			    (IPAHAL_MAX_PIPES_PER_REG - IPAHAL_PRODUCER_PIPE_NUM)));
-			hdr->dst_mask_63_32 =
-			    (u32)((u64)in->cons_bitmask[i][1] >> IPAHAL_PRODUCER_PIPE_NUM);
-			// TODO: for future when num pipes > 64
+			/*
+			 * IPA 7.0 consumers start at pipe 32, which maps to HW
+			 * destination bit 0. Skip producer word [0] and copy
+			 * words [1]/[2] to destination bits 0-31/32-63.
+			 * Word [2] preserves consumers at pipe 64 and above.
+			 */
+			hdr->dst_mask_31_0 = in->cons_bitmask[i][1];
+			hdr->dst_mask_63_32 = in->cons_bitmask[i][2];
 			hdr->dst_mask_95_64 = 0;
 			hdr->dst_mask_127_96 = 0;
 			/* CFG index range for this consumer starts here */

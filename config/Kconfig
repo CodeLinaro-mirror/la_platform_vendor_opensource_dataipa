@@ -92,3 +92,8 @@ config ECM_CONVERGENCE
         bool "Short description of export ECM_CONVERGENCE"
         help
           Long description of export ECM_CONVERGENCE
+
+config IPA_TETH_STATS_WA_QCTDD12730570
+        bool "Short description of export IPA_TETH_STATS_WA_QCTDD12730570"
+        help
+          Long description of export IPA_TETH_STATS_WA_QCTDD12730570
