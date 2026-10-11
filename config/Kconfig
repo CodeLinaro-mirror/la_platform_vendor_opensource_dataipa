@@ -97,3 +97,8 @@ config IPA_TETH_STATS_WA_QCTDD12730570
         bool "Short description of export IPA_TETH_STATS_WA_QCTDD12730570"
         help
           Long description of export IPA_TETH_STATS_WA_QCTDD12730570
+
+config IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+        bool "Short description of export IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598"
+        help
+          Long description of export IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
