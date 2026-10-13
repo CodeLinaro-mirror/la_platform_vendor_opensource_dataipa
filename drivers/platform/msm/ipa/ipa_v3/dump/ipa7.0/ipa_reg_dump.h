@@ -1364,6 +1364,8 @@ struct ipa_gen_regs_s {
 	  ipa_idle_indication_cfg;
 	struct ipa_hwio_def_ipa_clkon_cfg_s
 	  ipa_clkon_cfg;
+	struct ipa_hwio_def_ipa_clkon_cfg_1_s
+	  ipa_clkon_cfg_1;
 	struct ipa_hwio_def_ipa_timers_xo_clk_div_cfg_s
 	  ipa_timers_xo_clk_div_cfg;
 	struct ipa_hwio_def_ipa_timers_pulse_gran_cfg_s

@@ -2857,6 +2857,8 @@ struct ipa_debug_ctx {
  * @pkt_init_imm_opcode: opcode for IP_PACKET_INIT imm cmd
  * @enable_clock_scaling: clock scaling is enabled ?
  * @curr_ipa_clk_rate: IPA current clock rate
+ * @turbo_l3_cgcs_open: Turbo_L3 CGCs may be open and require cleanup when
+ *	CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862 is enabled
  * @wcstats: wlan common buffer stats
  * @uc_ctx: uC interface context
  * @uc_wdi_ctx: WDI specific fields for uC interface
@@ -3046,6 +3048,9 @@ struct ipa3_context {
 	u32 standard_output_en;
 	u32 enable_napi_chain;
 	u32 curr_ipa_clk_rate;
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	bool turbo_l3_cgcs_open;
+#endif
 	bool q6_proxy_clk_vote_valid;
 	struct mutex q6_proxy_clk_vote_mutex;
 	u32 q6_proxy_clk_vote_cnt;

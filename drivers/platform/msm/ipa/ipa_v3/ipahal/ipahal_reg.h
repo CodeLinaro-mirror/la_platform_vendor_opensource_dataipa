@@ -134,6 +134,7 @@ enum ipahal_reg_name {
 	IPA_HPS_SEQUENCER_FIRST,
 	IPA_HPS_SEQUENCER_LAST,
 	IPA_CLKON_CFG,
+	IPA_CLKON_CFG_1,
 	IPA_QTIME_TIMESTAMP_CFG,
 	IPA_TIMERS_PULSE_GRAN_CFG,
 	IPA_TIMERS_XO_CLK_DIV_CFG,
@@ -1230,5 +1231,10 @@ void ipahal_get_fltrt_hash_flush_valmask(
 void ipahal_get_fltrt_cache_flush_valmask(
 	struct ipahal_reg_fltrt_cache_flush *flush,
 	struct ipahal_reg_valmask *valmask);
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+int ipahal_open_turbo_l3_cgcs(void);
+int ipahal_close_turbo_l3_cgcs(void);
+#endif
 
 #endif /* _IPAHAL_REG_H_ */
