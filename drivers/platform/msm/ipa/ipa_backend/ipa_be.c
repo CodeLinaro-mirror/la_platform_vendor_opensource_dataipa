@@ -1110,7 +1110,8 @@ ipa_tx_status_t ipa_be_ipv4_send_request(struct ipa_ctx_instance *ipa_ctx, struc
 {
 	//struct ipa_response_msg *response;
 	//enum ipa_cmn_response ret;
-	IPA_BE_DBG("ECMIPA msg type %u\n", msg->cm.type);
+	IPA_BE_LOW("ECMIPA msg type %s(%u)\n",
+		   ipa_be_message_type_to_string(msg->cm.type), msg->cm.type);
 	if (msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_MSG ||
 	    msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_TS_ONLY_MSG ||
 	    msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_STATS_ONLY_MSG) {
@@ -1125,7 +1126,7 @@ ipa_tx_status_t ipa_be_ipv4_send_request(struct ipa_ctx_instance *ipa_ctx, struc
 	struct ipa_ctx_instance_internal *ipa_be_ctx = &__ipa_be_ctx;
 	struct ipa_ipv4_work *ipv4_work;
 
-	IPA_BE_DBG("ECMIPA entry ipa_be_ipv4_send_request called ipa_ctx %p\n", ipa_ctx);
+	IPA_BE_LOW("ECMIPA entry ipa_be_ipv4_send_request called ipa_ctx %p\n", ipa_ctx);
 
 	ipv4_work = kmalloc(sizeof(*ipv4_work), GFP_ATOMIC);
 	if (!ipv4_work) {
@@ -1175,8 +1176,8 @@ ipa_tx_status_t ipa_be_ipv6_send_request(struct ipa_ctx_instance *ipa_ctx, struc
 	struct ipa_ctx_instance_internal *ipa_be_ctx = &__ipa_be_ctx;
 	struct ipa_ipv6_work *ipv6_work;
 
-	IPA_BE_DBG("ECMIPA entry ipa_be_ipv6_send_request called ipa_ctx %p\n", ipa_ctx);
-	IPA_BE_DBG("ECMIPA msg type %u\n", msg->cm.type);
+	IPA_BE_LOW("ECMIPA msg type %s(%u)\n",
+		   ipa_be_message_type_to_string(msg->cm.type), msg->cm.type);
 
 	if (msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_MSG ||
 	    msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_TS_ONLY_MSG ||
@@ -1188,6 +1189,8 @@ ipa_tx_status_t ipa_be_ipv6_send_request(struct ipa_ctx_instance *ipa_ctx, struc
 		return IPA_TX_FAILURE_NOT_ENABLED;
 #endif
 	}
+
+	IPA_BE_LOW("ECMIPA entry ipa_be_ipv6_send_request called ipa_ctx %p\n", ipa_ctx);
 
 	ipv6_work = kmalloc(sizeof(*ipv6_work), GFP_ATOMIC);
 	if (!ipv6_work) {

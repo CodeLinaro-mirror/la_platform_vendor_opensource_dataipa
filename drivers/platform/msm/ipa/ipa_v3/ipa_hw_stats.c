@@ -3765,6 +3765,38 @@ int ipa_reset_all_drop_stats(void)
 	return 0;
 }
 
+/*
+ * Map the NAT and CT stats counters through the SRAM direct access window, so
+ * ipa_read_nat_ct_stats() can read them without an immediate command. The
+ * mapping is kept for the lifetime of the driver. Failing to map is not fatal:
+ * ipa_get_nat_ct_stats() does not need it, and ipa_read_nat_ct_stats() then
+ * returns -ENODEV.
+ */
+static void ipa_map_nat_ct_stats(void)
+{
+	phys_addr_t phys;
+
+	if (ipa3_ctx->hw_stats->nat_ct.mmio)
+		return;
+
+	phys = ipa3_ctx->ipa_wrapper_base +
+		ipa3_ctx->ctrl->ipa_reg_base_ofst +
+		ipahal_get_reg_n_ofst(IPA_SW_AREA_RAM_DIRECT_ACCESS_n,
+			ipa3_ctx->smem_restricted_bytes / 4) +
+		IPA_MEM_PART(nat_ct_stats_counters_ofst);
+
+	/* The counters are read one 64-bit word at a time */
+	if (!IS_ALIGNED(phys, sizeof(u64))) {
+		IPAERR("NAT and CT stats at %pa are not 64-bit aligned\n", &phys);
+		return;
+	}
+
+	ipa3_ctx->hw_stats->nat_ct.mmio = ioremap(phys,
+		IPA_MEM_PART(nat_ct_stats_counters_size));
+	if (!ipa3_ctx->hw_stats->nat_ct.mmio)
+		IPAERR("fail to ioremap NAT and CT stats\n");
+}
+
 int ipa_init_nat_ct_stats(void)
 {
 	struct ipahal_stats_init_pyld *pyld;
@@ -4028,6 +4060,7 @@ int ipa_init_nat_ct_stats(void)
 		goto destroy_imm;
 	}
 
+	ipa_map_nat_ct_stats();
 	ret = 0;
 
 destroy_imm:
@@ -4167,6 +4200,59 @@ int ipa_get_nat_ct_stats(u16 counter_index,
 	struct ipahal_stats_nat_ct *out)
 {
 	return ipa_get_nat_ct_stats_range(counter_index, counter_index, out, 1);
+}
+
+/*
+ * ipa_read_nat_ct_stats() - Read a NAT and CT stats counter from SRAM
+ *
+ * Unlike ipa_get_nat_ct_stats(), the counter is read through the SRAM direct
+ * access window: no immediate command is sent and the counter is not cleared,
+ * so it keeps counting from its previous value. Each 64-bit word is read in a
+ * single access, which HW updates atomically.
+ *
+ * The caller must hold an IPA clock vote.
+ */
+int ipa_read_nat_ct_stats(u16 counter_index,
+	struct ipahal_stats_nat_ct *out)
+{
+	struct ipahal_stats_get_offset_nat_ct get_offset = { 0 };
+	struct ipahal_stats_offset offset = { 0 };
+	u64 raw[4];
+	u32 i;
+	int ret;
+
+	if (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)
+		return -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+
+	if (!(ipa3_ctx->hw_stats && ipa3_ctx->hw_stats->enabled))
+		return -EPERM;
+
+	if (!ipa3_ctx->hw_stats->nat_ct.mmio)
+		return -ENODEV;
+
+	get_offset.counter_index = counter_index;
+	get_offset.max_counters = ipa3_ctx->hw_stats->nat_ct.init.max_counters;
+
+	ret = ipahal_stats_get_offset(IPAHAL_HW_STATS_NAT_CT, &get_offset, &offset);
+	if (ret) {
+		IPAERR("failed to get offset from hal %d\n", ret);
+		return ret;
+	}
+
+	if (offset.size > sizeof(raw)) {
+		IPAERR("counter size %u is larger than %zu\n",
+			offset.size, sizeof(raw));
+		return -EINVAL;
+	}
+
+	for (i = 0; i < offset.size / sizeof(raw[0]); i++)
+		raw[i] = readq_relaxed(ipa3_ctx->hw_stats->nat_ct.mmio +
+			offset.offset + i * sizeof(raw[0]));
+
+	return ipahal_parse_stats(IPAHAL_HW_STATS_NAT_CT, NULL, raw, out);
 }
 
 int ipa_set_nat_ct_stats(u16 counter_index,

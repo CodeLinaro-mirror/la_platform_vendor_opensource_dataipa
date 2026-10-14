@@ -296,12 +296,19 @@ static DEFINE_MUTEX(ipa_be_nat_mgmt_lock);
  * snapshot because allocation may return an already-live shared index. ECM
  * (ipa_sync_*, via
  * get_ct_stats_cached) and stats_mgr (ipa_be_query_tuple_stats) read total
- * non-destructively. ipa_be_cum_lock nests inside ipa_be_nat_mgmt_lock /
+ * non-destructively. An ECM sync also adds the counts gathered since the last
+ * poll, read from SRAM without clearing them, so ECM gets the exact count at
+ * the time of the sync. ipa_be_cum_lock nests inside ipa_be_nat_mgmt_lock /
  * cache_lock.
+ *
+ * ecm_snap holds the count taken at the start of an ECM sync round, so all
+ * pages of the round report the same point in time.
  */
 struct ipa_be_cum_counter {
 	struct ipahal_stats_nat_ct total;       /* monotonic cumulative */
 	struct ipahal_stats_nat_ct ecm_last;    /* last total reported to ECM */
+	struct ipahal_stats_nat_ct ecm_snap;    /* count at the start of the ECM sync round */
+	bool ecm_snap_valid;                    /* ecm_snap is not yet reported */
 	bool active;
 };
 static struct ipa_be_cum_counter *ipa_be_cum;
@@ -437,7 +444,9 @@ static void ipa_be_stats_poll_work_fn(struct work_struct *work)
 	/* Per-flow mode can read the complete contiguous counter region in one
 	 * DMA because every returned counter is accumulated. Per-client mode only
 	 * accumulates its snapshot, so it must not clear a counter assigned after
-	 * that snapshot.
+	 * that snapshot. In both modes ipa_be_cum_lock is held from the read to
+	 * the update of total, so an ECM sync, which adds the counter's SRAM value
+	 * to total, never sees the counter cleared but not yet added.
 	 */
 	if (n) {
 		if (ipa_be_stats_per_flow()) {
@@ -3964,6 +3973,120 @@ int ipa_be_remove_pdn(uint32_t pub_ip, int pdn_iface)
 }
 EXPORT_SYMBOL(ipa_be_remove_pdn);
 
+/* acc += d, per field. */
+static void ipa_be_stats_add(struct ipahal_stats_nat_ct *acc,
+			     const struct ipahal_stats_nat_ct *d)
+{
+	acc->num_pkts_inbound        += d->num_pkts_inbound;
+	acc->num_pkts_cache_inbound  += d->num_pkts_cache_inbound;
+	acc->num_bytes_inbound       += d->num_bytes_inbound;
+	acc->num_pkts_outbound       += d->num_pkts_outbound;
+	acc->num_pkts_cache_outbound += d->num_pkts_cache_outbound;
+	acc->num_bytes_outbound      += d->num_bytes_outbound;
+}
+
+/* out = a - b, per field. */
+static void ipa_be_stats_sub(struct ipahal_stats_nat_ct *out,
+			     const struct ipahal_stats_nat_ct *a,
+			     const struct ipahal_stats_nat_ct *b)
+{
+	out->num_pkts_inbound        = a->num_pkts_inbound - b->num_pkts_inbound;
+	out->num_pkts_cache_inbound  = a->num_pkts_cache_inbound - b->num_pkts_cache_inbound;
+	out->num_bytes_inbound       = a->num_bytes_inbound - b->num_bytes_inbound;
+	out->num_pkts_outbound       = a->num_pkts_outbound - b->num_pkts_outbound;
+	out->num_pkts_cache_outbound = a->num_pkts_cache_outbound - b->num_pkts_cache_outbound;
+	out->num_bytes_outbound      = a->num_bytes_outbound - b->num_bytes_outbound;
+}
+
+/*
+ * Current count of a counter: total plus the uncleared HW count in SRAM, or
+ * total alone if SRAM cannot be read. Caller holds ipa_be_cum_lock and an IPA
+ * clock vote.
+ */
+static void ipa_be_cum_now_locked(uint16_t stats_cnt,
+				  struct ipahal_stats_nat_ct *now)
+{
+	struct ipahal_stats_nat_ct hw = {};
+	int ret;
+
+	ret = ipa_read_nat_ct_stats(stats_cnt, &hw);
+	if (ret) {
+		IPA_BE_LOW("SRAM read of counter %u failed: %d\n", stats_cnt, ret);
+		memset(&hw, 0, sizeof(hw));
+	} else {
+		IPA_BE_LOW("SRAM counter %u: "
+			   "inbound_pkts=%u inbound_cache_pkts=%u inbound_bytes=%llu "
+			   "outbound_pkts=%u outbound_cache_pkts=%u outbound_bytes=%llu\n",
+			   stats_cnt,
+			   hw.num_pkts_inbound, hw.num_pkts_cache_inbound,
+			   hw.num_bytes_inbound,
+			   hw.num_pkts_outbound, hw.num_pkts_cache_outbound,
+			   hw.num_bytes_outbound);
+	}
+	*now = ipa_be_cum[stats_cnt].total;
+	ipa_be_stats_add(now, &hw);
+}
+
+/*
+ * Delta since the last report to ECM; advances ecm_last. With use_snap, the
+ * unreported round-start snapshot is used, else the current count. Any report
+ * drops the snapshot. Caller holds ipa_be_cum_lock and an IPA clock vote.
+ */
+static void ipa_be_cum_ecm_delta_locked(uint16_t stats_cnt, bool use_snap,
+					struct ipahal_stats_nat_ct *out)
+{
+	struct ipa_be_cum_counter *c = &ipa_be_cum[stats_cnt];
+	struct ipahal_stats_nat_ct now;
+
+	if (use_snap && c->ecm_snap_valid)
+		now = c->ecm_snap;
+	else
+		ipa_be_cum_now_locked(stats_cnt, &now);
+	c->ecm_snap_valid = false;
+
+	ipa_be_stats_sub(out, &now, &c->ecm_last);
+	c->ecm_last = now;
+}
+
+/*
+ * Snapshot the count of every IPv4 or IPv6 flow at the start of an ECM sync
+ * round. Caller holds an IPA clock vote.
+ */
+static void ipa_be_ecm_snapshot(bool v6)
+{
+	int i;
+
+	if (v6 && NatBase && NatBase->m_cache) {
+		mutex_lock(&NatBase->cache_lock);
+		mutex_lock(&ipa_be_cum_lock);
+		for (i = 0; ipa_be_cum && i < NatBase->m_maxEntries; i++) {
+			u16 c = NatBase->m_cache[i].ipv6_ct.all_pkts_stats_cnt_index;
+
+			if (!NatBase->m_cache[i].m_enabled ||
+			    NatBase->m_cache[i].m_type != IPA_IP_v6 ||
+			    !c || c >= ipa_be_cum_n)
+				continue;
+			ipa_be_cum_now_locked(c, &ipa_be_cum[c].ecm_snap);
+			ipa_be_cum[c].ecm_snap_valid = true;
+		}
+		mutex_unlock(&ipa_be_cum_lock);
+		mutex_unlock(&NatBase->cache_lock);
+	} else if (!v6 && nat_app && nat_app->cache) {
+		mutex_lock(&nat_app->cache_lock);
+		mutex_lock(&ipa_be_cum_lock);
+		for (i = 0; ipa_be_cum && i < nat_app->max_entries; i++) {
+			u16 c = nat_app->cache[i].all_pkts_stats_cnt_index;
+
+			if (!nat_app->cache[i].enabled || !c || c >= ipa_be_cum_n)
+				continue;
+			ipa_be_cum_now_locked(c, &ipa_be_cum[c].ecm_snap);
+			ipa_be_cum[c].ecm_snap_valid = true;
+		}
+		mutex_unlock(&ipa_be_cum_lock);
+		mutex_unlock(&nat_app->cache_lock);
+	}
+}
+
 /* Drain one clear-on-read counter into the cumulative table before its rule is
  * removed. The ECM snapshot is advanced only after the final record is built.
  */
@@ -3976,11 +4099,15 @@ static int ipa_be_fold_hw_into_cum(uint16_t stats_cnt)
 	if (!stats_cnt)
 		return -ENOENT;
 
+	/*
+	 * Hold ipa_be_cum_lock from the read and clear to the update of total,
+	 * so an ECM sync never sees the counter cleared but not yet added.
+	 */
 	IPA_ACTIVE_CLIENTS_INC_SIMPLE();
+	mutex_lock(&ipa_be_cum_lock);
 	got_hw = (ipa_get_nat_ct_stats(stats_cnt, &hw) == 0);
 	IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 
-	mutex_lock(&ipa_be_cum_lock);
 	if (!ipa_be_cum || stats_cnt >= ipa_be_cum_n) {
 		mutex_unlock(&ipa_be_cum_lock);
 		return -ENOENT;
@@ -4002,25 +4129,20 @@ static int ipa_be_fold_hw_into_cum(uint16_t stats_cnt)
 static int ipa_be_take_ecm_delta(uint16_t stats_cnt,
 		struct ipahal_stats_nat_ct *out)
 {
-	struct ipa_be_cum_counter *c;
-
 	if (!stats_cnt || !out)
 		return -ENOENT;
 
+	/* The counter is read from SRAM, which needs IPA clocked. */
+	IPA_ACTIVE_CLIENTS_INC_SIMPLE();
 	mutex_lock(&ipa_be_cum_lock);
 	if (!ipa_be_cum || stats_cnt >= ipa_be_cum_n) {
 		mutex_unlock(&ipa_be_cum_lock);
+		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 		return -ENOENT;
 	}
-	c = &ipa_be_cum[stats_cnt];
-	out->num_pkts_inbound = c->total.num_pkts_inbound - c->ecm_last.num_pkts_inbound;
-	out->num_pkts_cache_inbound = c->total.num_pkts_cache_inbound - c->ecm_last.num_pkts_cache_inbound;
-	out->num_bytes_inbound = c->total.num_bytes_inbound - c->ecm_last.num_bytes_inbound;
-	out->num_pkts_outbound = c->total.num_pkts_outbound - c->ecm_last.num_pkts_outbound;
-	out->num_pkts_cache_outbound = c->total.num_pkts_cache_outbound - c->ecm_last.num_pkts_cache_outbound;
-	out->num_bytes_outbound = c->total.num_bytes_outbound - c->ecm_last.num_bytes_outbound;
-	c->ecm_last = c->total;
+	ipa_be_cum_ecm_delta_locked(stats_cnt, false, out);
 	mutex_unlock(&ipa_be_cum_lock);
+	IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 	return 0;
 }
 
@@ -4749,12 +4871,11 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 /**
  * get_ct_stats_cached() - Return the ECM delta for a stats counter.
  *
- * Serves from the poller-maintained cumulative table instead of reading the
- * clear-on-read HW counter, so ECM no longer races stats_mgr. Reports the delta
- * since the previous ECM sync (cumulative total minus the last-reported
- * snapshot), preserving ECM's on-the-wire delta semantics. The per-cycle cache,
- * keyed by stats_cnt, ensures a counter shared by more than one entry in the
- * same cycle advances ecm_last only once and returns the same delta to all.
+ * Returns the delta since the last ECM report, using the round-start snapshot
+ * (ipa_be_ecm_snapshot()) if available, else the cumulative total plus the
+ * uncleared HW count in SRAM. The per-cycle cache, keyed by stats_cnt, makes a
+ * shared counter advance ecm_last once and return the same delta to all
+ * entries. Caller holds an IPA clock vote.
  *
  * @stats_cnt: HW stats counter index (cache key and ipa_be_cum[] index)
  * @cache:     per-cycle stats cache array (indexed by stats_cnt)
@@ -4770,8 +4891,6 @@ static int get_ct_stats_cached(uint16_t stats_cnt,
 				u32 cache_len,
 				struct ipahal_stats_nat_ct *out)
 {
-	struct ipa_be_cum_counter *c;
-
 	if (stats_cnt >= cache_len)
 		return -ENOENT;
 
@@ -4785,18 +4904,7 @@ static int get_ct_stats_cached(uint16_t stats_cnt,
 		mutex_unlock(&ipa_be_cum_lock);
 		return -ENOENT;
 	}
-	c = &ipa_be_cum[stats_cnt];
-	{
-		struct ipahal_stats_nat_ct *t = &c->total, *l = &c->ecm_last;
-
-		out->num_pkts_inbound        = t->num_pkts_inbound - l->num_pkts_inbound;
-		out->num_pkts_cache_inbound  = t->num_pkts_cache_inbound - l->num_pkts_cache_inbound;
-		out->num_bytes_inbound       = t->num_bytes_inbound - l->num_bytes_inbound;
-		out->num_pkts_outbound       = t->num_pkts_outbound - l->num_pkts_outbound;
-		out->num_pkts_cache_outbound = t->num_pkts_cache_outbound - l->num_pkts_cache_outbound;
-		out->num_bytes_outbound      = t->num_bytes_outbound - l->num_bytes_outbound;
-	}
-	c->ecm_last = c->total;
+	ipa_be_cum_ecm_delta_locked(stats_cnt, true, out);
 	mutex_unlock(&ipa_be_cum_lock);
 
 	cache[stats_cnt] = *out;
@@ -5380,6 +5488,8 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 	uint32_t inbound_handle;
 	uint32_t old_timestamp;
 	int ret;
+	bool has_delta;
+	bool ts_valid;
 	bool is_timestamp = true;
 	bool is_stats = true;
 	u32 entry_stats_cache_len = 0;
@@ -5413,7 +5523,7 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 	sync_many = &msg->msg.conn_stats_many;
 	start_index = sync_many->index;
 
-	IPA_BE_DBG("Sync many stats request (IPv6): start_index=%u, size=%u\n",
+	IPA_BE_LOW("Sync many stats request (IPv6): start_index=%u, size=%u\n",
 		   start_index, sync_many->size);
 
 	/* Validate IPv6 CT table handle */
@@ -5431,15 +5541,14 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 		return IPA_TX_FAILURE_TOO_SHORT;
 	}
 
-	if (is_timestamp) {
+	/* Flush timestamps once per round; on failure, still report stats */
+	if (is_timestamp && start_index == 0) {
 		IPA_BE_LOW("Flushing timestamp for IPv6 CT table hdl=%u\n",
 			NatBase->ct_table_hdl);
 		ret = ipa_ipv6ct_timestamp_flush(NatBase->ct_table_hdl);
-		if (ret < 0) {
+		if (ret < 0)
 			IPA_BE_ERR("Failed to flush IPv6 CT timestamp, hdl=%u ret=%d\n",
 				NatBase->ct_table_hdl, ret);
-			return IPA_TX_FAILURE;
-		}
 	}
 
 	if (is_stats) {
@@ -5457,6 +5566,13 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 			kfree(entry_stats_cache_valid);
 			return IPA_TX_FAILURE;
 		}
+
+		/* The counters are read from SRAM, which needs IPA clocked. */
+		IPA_ACTIVE_CLIENTS_INC_SIMPLE();
+
+		/* Snapshot all flows at round start */
+		if (start_index == 0)
+			ipa_be_ecm_snapshot(true);
 	}
 
 	/* Iterate through IPv6 CT cache entries starting from the requested index */
@@ -5480,6 +5596,7 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 
 		mutex_unlock(&NatBase->cache_lock);
 
+		ts_valid = false;
 		if (is_timestamp) {
 			/* Query timestamp for this IPv6 flow (without holding
 			 * the lock). Both halves of a NAT flow are sampled, or a
@@ -5490,10 +5607,11 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 							 old_timestamp,
 							 &timestamp);
 			if (ret) {
+				/* Still report the stats; leave inc_ticks at 0 */
 				IPA_BE_LOW("Failed to query timestamp for IPv6 CT entry %d, rule_hdl=%u\n",
 					   i, rule_handle);
-				/* Continue to next entry instead of failing completely */
-				continue;
+			} else {
+				ts_valid = true;
 			}
 		}
 
@@ -5517,7 +5635,7 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 
 		conn_sync->flow_rule_id = NatBase->m_cache[i].ipv6_ct.flow_rule_id;
 
-		if (is_timestamp) {
+		if (ts_valid) {
 			/* Only set inc_ticks if timestamp has changed (entry is active) */
 			old_timestamp = NatBase->m_cache[i].m_timestamp;
 			if (timestamp != old_timestamp) {
@@ -5530,6 +5648,7 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 
 		mutex_unlock(&NatBase->cache_lock);
 
+		has_delta = false;
 		if (is_stats &&
 		    NatBase->m_cache[i].ipv6_ct.all_pkts_stats_cnt_index > 0) {
 			struct ipahal_stats_nat_ct stats = {};
@@ -5544,7 +5663,7 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 					   NatBase->m_cache[i].ipv6_ct.all_pkts_stats_cnt_index,
 					   ret);
 			} else {
-				IPA_BE_DBG("Rule %d stats: idx=%u "
+				IPA_BE_LOW("Rule %d stats: idx=%u "
 					   "inbound_pkts=%u inbound_cache_pkts=%u inbound_bytes=%llu "
 					   "outbound_pkts=%u outbound_cache_pkts=%u outbound_bytes=%llu\n",
 					   i, NatBase->m_cache[i].ipv6_ct.all_pkts_stats_cnt_index,
@@ -5565,8 +5684,9 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 				conn_sync->return_tx_packet_count       = stats.num_pkts_outbound;
 				conn_sync->return_tx_byte_count         = stats.num_bytes_outbound;
 				conn_sync->return_tx_packet_count_cache = stats.num_pkts_cache_outbound;
+				has_delta = stats.num_pkts_inbound || stats.num_pkts_outbound;
 
-				IPA_BE_DBG("Collected stats for entry %d: idx=%u\n"
+				IPA_BE_LOW("Collected stats for entry %d: idx=%u\n"
 					   "flow_rx_pkts=%u flow_rx_bytes=%u flow_rx_pkt_cache=%u\n"
 					   "flow_tx_pkts=%u flow_tx_bytes=%u flow_tx_pkt_cache=%u\n"
 					   "return_rx_pkts=%u return_rx_bytes=%u return_rx_pkt_cache=%u\n"
@@ -5587,12 +5707,19 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 			}
 		}
 
+		/*
+		 * A stats-only sync has nothing to report for an entry whose counters
+		 * did not move, so leave it out of the response.
+		 */
+		if (!is_timestamp && !has_delta)
+			continue;
+
 		/* Poll path always emits STATS; FLUSH_SWITCH_AE is pushed
 		 * separately by ipa_be_signal_iface_offline.
 		 */
 		conn_sync->reason = IPA_RULE_SYNC_REASON_STATS;
 
-		IPA_BE_DBG("ECMIPA stats entry %d serial:%u proto:%u flow:%pI6:%u return:%pI6:%u ts:%u ticks:%u reason:%u\n",
+		IPA_BE_LOW("ECMIPA stats entry %d serial:%u proto:%u flow:%pI6:%u return:%pI6:%u ts:%u ticks:%u reason:%u\n",
 			   i,
 			   conn_sync->flow_rule_id, conn_sync->protocol,
 			   conn_sync->flow_ip, ntohs(conn_sync->flow_ident),
@@ -5620,9 +5747,11 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 	 */
 	sync_many->next = (next_index < NatBase->m_maxEntries) ? next_index : 0;
 
-	IPA_BE_DBG("Sync many stats response (IPv6): count=%u, next=%u\n",
+	IPA_BE_LOW("Sync many stats response (IPv6): count=%u, next=%u\n",
 		   sync_many->count, sync_many->next);
 
+	if (is_stats)
+		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 	kfree(entry_stats_cache);
 	kfree(entry_stats_cache_valid);
 
@@ -5694,6 +5823,8 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 	uint32_t old_timestamp;
 	uint16_t stats_cnt_index;
 	int ret;
+	bool has_delta;
+	bool ts_valid;
 	bool is_timestamp = true;
 	bool is_stats = true;
 	u32 entry_stats_cache_len = 0;
@@ -5736,7 +5867,7 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 	sync_many = &msg->msg.conn_stats_many;
 	start_index = sync_many->index;
 
-	IPA_BE_DBG("Sync many stats request: start_index=%u, size=%u\n",
+	IPA_BE_LOW("Sync many stats request: start_index=%u, size=%u\n",
 		   start_index, sync_many->size);
 
 	/* Validate NAT table handle */
@@ -5772,15 +5903,14 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 	IPA_BE_LOW("Starting iteration from index %u to %d (buffer capacity=%u)\n",
 		   start_index, nat_app->max_entries, max_entries);
 
-	if (is_timestamp) {
+	/* Flush timestamps once per round; on failure, still report stats */
+	if (is_timestamp && start_index == 0) {
 		IPA_BE_LOW("Flushing timestamp for nat table hdl=%u\n",
 			nat_app->nat_table_hdl);
 		ret = ipa_nat_timestamp_flush(nat_app->nat_table_hdl);
-		if (ret < 0) {
+		if (ret < 0)
 			IPA_BE_ERR("Failed to flush NAT timestamp, hdl=%u ret=%d\n",
 				nat_app->nat_table_hdl, ret);
-			return IPA_TX_FAILURE;
-		}
 	}
 
 	if (is_stats) {
@@ -5798,6 +5928,13 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 			kfree(entry_stats_cache_valid);
 			return IPA_TX_FAILURE;
 		}
+
+		/* The counters are read from SRAM, which needs IPA clocked. */
+		IPA_ACTIVE_CLIENTS_INC_SIMPLE();
+
+		/* Snapshot all flows at round start */
+		if (start_index == 0)
+			ipa_be_ecm_snapshot(false);
 	}
 
 	/* Iterate through NAT table entries starting from the requested index */
@@ -5835,12 +5972,15 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 
 		mutex_unlock(&nat_app->cache_lock);
 
+		ts_valid = false;
 		if (is_timestamp) {
 			/* Query timestamp for this NAT entry (without holding lock) */
 			ret = ipa_nat_query_timestamp(nat_app->nat_table_hdl,
 						      rule_hdl,
 						      &timestamp);
-			if (ret) {
+			if (!ret) {
+				ts_valid = true;
+			} else {
 				IPA_BE_ERR("Failed to query timestamp for entry %d: rule_hdl=%u, ret=%d\n",
 					   i, rule_hdl, ret);
 				mutex_lock(&nat_app->cache_lock);
@@ -5849,8 +5989,7 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 					   &nat_app->cache[i].target_ip, nat_app->cache[i].target_port,
 					   nat_app->cache[i].protocol, nat_app->cache[i].pdn_index);
 				mutex_unlock(&nat_app->cache_lock);
-				/* Continue to next entry instead of failing completely */
-				continue;
+				/* Still report the stats; leave inc_ticks at 0 */
 			}
 		}
 
@@ -5888,7 +6027,7 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 		conn_sync->return_ident = htons(nat_app->cache[i].target_port);
 		conn_sync->return_ident_xlate = htons(nat_app->cache[i].target_port);
 		conn_sync->flow_rule_id = nat_app->cache[i].flow_rule_id;
-		if (is_timestamp) {
+		if (ts_valid) {
 			/* Only set inc_ticks if timestamp has changed (entry is active) */
 			old_timestamp = nat_app->cache[i].timestamp;
 			if (timestamp != old_timestamp) {
@@ -5899,6 +6038,7 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 			/* If timestamp hasn't changed, leave inc_ticks as 0 (entry is inactive) */
 		}
 
+		has_delta = false;
 		stats_cnt_index = nat_app->cache[i].all_pkts_stats_cnt_index;
 
 		mutex_unlock(&nat_app->cache_lock);
@@ -5913,7 +6053,7 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 				IPA_BE_ERR("Failed to get stats for NAT entry %d: idx=%u, ret=%d\n",
 					   i, stats_cnt_index, ret);
 			} else {
-				IPA_BE_DBG("Rule %d stats: idx=%u "
+				IPA_BE_LOW("Rule %d stats: idx=%u "
 					   "inbound_pkts=%u inbound_cache_pkts=%u inbound_bytes=%llu "
 					   "outbound_pkts=%u outbound_cache_pkts=%u outbound_bytes=%llu\n",
 					   i, stats_cnt_index,
@@ -5934,8 +6074,9 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 				conn_sync->return_tx_packet_count       = stats.num_pkts_outbound;
 				conn_sync->return_tx_byte_count         = stats.num_bytes_outbound;
 				conn_sync->return_tx_packet_count_cache = stats.num_pkts_cache_outbound;
+				has_delta = stats.num_pkts_inbound || stats.num_pkts_outbound;
 
-				IPA_BE_DBG("Collected stats for entry %d: idx=%u%s\n"
+				IPA_BE_LOW("Collected stats for entry %d: idx=%u%s\n"
 					   "flow_rx_pkts=%u flow_rx_bytes=%u flow_rx_pkt_cache=%u\n"
 					   "flow_tx_pkts=%u flow_tx_bytes=%u flow_tx_pkt_cache=%u\n"
 					   "return_rx_pkts=%u return_rx_bytes=%u return_rx_pkt_cache=%u\n"
@@ -5957,18 +6098,25 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 			}
 		}
 
+		/*
+		 * A stats-only sync has nothing to report for an entry whose counters
+		 * did not move, so leave it out of the response.
+		 */
+		if (!is_timestamp && !has_delta)
+			continue;
+
 		/* Poll path always emits STATS; FLUSH_SWITCH_AE is pushed
 		 * separately by ipa_be_signal_iface_offline.
 		 */
 		conn_sync->reason = IPA_RULE_SYNC_REASON_STATS;
 
-		IPA_BE_DBG("ECMIPA stats entry %d resp[%u] serial:%u proto:%u flow:%pI4h:%u return:%pI4h:%u\n",
+		IPA_BE_LOW("ECMIPA stats entry %d resp[%u] serial:%u proto:%u flow:%pI4h:%u return:%pI4h:%u\n",
 			   i, count,
 			   conn_sync->flow_rule_id, conn_sync->protocol,
 			   &conn_sync->flow_ip, ntohs(conn_sync->flow_ident),
 			   &conn_sync->return_ip, ntohs(conn_sync->return_ident));
 
-		IPA_BE_DBG("ECMIPA stats entry %d xlate flow:%pI4h:%u return:%pI4h:%u ts:%u ticks:%u reason:%u pdn:%u\n",
+		IPA_BE_LOW("ECMIPA stats entry %d xlate flow:%pI4h:%u return:%pI4h:%u ts:%u ticks:%u reason:%u pdn:%u\n",
 			   i,
 			   &conn_sync->flow_ip_xlate, ntohs(conn_sync->flow_ident_xlate),
 			   &conn_sync->return_ip_xlate, ntohs(conn_sync->return_ident_xlate),
@@ -5980,7 +6128,7 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 	/* Set the response fields */
 	sync_many->count = count;
 
-	IPA_BE_DBG("Iteration complete: stopped at index %d, collected %u entries\n", i, count);
+	IPA_BE_LOW("Iteration complete: stopped at index %d, collected %u entries\n", i, count);
 
 	/* Find next valid entry index for continuation */
 	next_index = i;
@@ -6002,7 +6150,7 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 		IPA_BE_LOW("No more entries available, signaling completion (next=0)\n");
 	}
 
-	IPA_BE_DBG("Sync many stats response: count=%u, next=%u\n",
+	IPA_BE_LOW("Sync many stats response: count=%u, next=%u\n",
 		   sync_many->count, sync_many->next);
 
 	/* Set response status */
@@ -6012,6 +6160,8 @@ ipa_tx_status_t ipa_sync_ipv4_stats_many_msg(struct ipa_ctx_instance_internal *i
 	IPA_BE_LOW("Summary: start_index=%u, end_index=%d, scanned=%d, collected=%u, next=%u\n",
 		   start_index, i, i - start_index, count, sync_many->next);
 
+	if (is_stats)
+		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 	kfree(entry_stats_cache);
 	kfree(entry_stats_cache_valid);
 	return IPA_TX_SUCCESS;
@@ -6164,12 +6314,14 @@ static int ipa_be_flush_flows(int iface_idx)
 		}
 
 		/* Capture final HW stats: timestamp first, then per-flow
-		 * counters (HW/driver-mandated sequence).
+		 * counters (HW/driver-mandated sequence). The counters are
+		 * reported as their delta since the last ECM sync.
 		 */
 		IPA_ACTIVE_CLIENTS_INC_SIMPLE();
 		ipa_nat_query_timestamp(nat_app->nat_table_hdl, local.rule_hdl, &ts);
-		if (local.all_pkts_stats_cnt_index > 0)
-			ipa_get_nat_ct_stats(local.all_pkts_stats_cnt_index, &stats);
+		if (local.all_pkts_stats_cnt_index > 0 &&
+		    !ipa_be_fold_hw_into_cum(local.all_pkts_stats_cnt_index))
+			ipa_be_take_ecm_delta(local.all_pkts_stats_cnt_index, &stats);
 		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 		mutex_unlock(&ipa_be_nat_mgmt_lock);
 
@@ -6342,13 +6494,16 @@ v6_path:
 			continue;
 		}
 
-		/* Capture final HW stats: timestamp first, then counters. */
+		/* Capture final HW stats: timestamp first, then the counters'
+		 * delta since the last ECM sync.
+		 */
 		IPA_ACTIVE_CLIENTS_INC_SIMPLE();
 		ipa_ct_query_timestamp(NatBase->ct_table_hdl,
 				       local6.rule_handle, &ts6);
-		if (local6.all_pkts_stats_cnt_index > 0)
-			ipa_get_nat_ct_stats(local6.all_pkts_stats_cnt_index,
-					     &stats6);
+		if (local6.all_pkts_stats_cnt_index > 0 &&
+		    !ipa_be_fold_hw_into_cum(local6.all_pkts_stats_cnt_index))
+			ipa_be_take_ecm_delta(local6.all_pkts_stats_cnt_index,
+					      &stats6);
 		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 		mutex_unlock(&ipa_be_nat_mgmt_lock);
 
