@@ -7647,6 +7647,8 @@ int ipa3_alloc_common_event_ring(void)
 	struct gsi_evt_ring_props gsi_evt_ring_props;
 	dma_addr_t evt_dma_addr = 0;
 	dma_addr_t evt_rp_dma_addr = 0;
+	u32 ring_size = ipa3_ctx->ulso_supported ?
+		IPA_ULSO_COMMON_EVENT_RING_SIZE : IPA_COMMON_EVENT_RING_SIZE;
 	int result;
 
 	memset(&gsi_evt_ring_props, 0, sizeof(gsi_evt_ring_props));
@@ -7654,7 +7656,7 @@ int ipa3_alloc_common_event_ring(void)
 	gsi_evt_ring_props.intr = GSI_INTR_IRQ;
 	gsi_evt_ring_props.re_size = GSI_EVT_RING_RE_SIZE_16B;
 
-	gsi_evt_ring_props.ring_len = IPA_COMMON_EVENT_RING_SIZE;
+	gsi_evt_ring_props.ring_len = ring_size;
 
 	gsi_evt_ring_props.ring_base_vaddr =
 		dma_alloc_coherent(ipa3_ctx->pdev,
@@ -7694,7 +7696,7 @@ int ipa3_alloc_common_event_ring(void)
 		IPAERR("gsi_alloc_evt_ring failed %d\n", result);
 		goto fail_alloc_evt_ring;
 	}
-	ipa3_ctx->gsi_evt_comm_ring_rem = IPA_COMMON_EVENT_RING_SIZE;
+	ipa3_ctx->gsi_evt_comm_ring_rem = ring_size;
 
 	return 0;
 fail_alloc_evt_ring:

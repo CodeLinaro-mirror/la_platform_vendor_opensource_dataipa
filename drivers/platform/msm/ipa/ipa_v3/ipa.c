@@ -8198,7 +8198,8 @@ static int ipa3_setup_apps_pipes(void)
 	if (!ipa3_ctx->ipa_config_is_mhi || ipa3_ctx->ipa_mhi_eth) {
 		memset(&sys_in, 0, sizeof(struct ipa_sys_connect_params));
 		sys_in.client = IPA_CLIENT_APPS_LAN_PROD;
-		sys_in.desc_fifo_sz = IPA_SYS_TX_DATA_DESC_FIFO_SZ;
+		sys_in.desc_fifo_sz = ipa3_ctx->ulso_supported ?
+			IPA_ULSO_LAN_PROD_DESC_FIFO_SZ : IPA_SYS_TX_DATA_DESC_FIFO_SZ;
 		sys_in.ipa_ep_cfg.mode.mode = IPA_BASIC;
 		if (ipa3_ctx->ulso_supported) {
 			sys_in.ipa_ep_cfg.ulso.ipid_min_max_idx =
