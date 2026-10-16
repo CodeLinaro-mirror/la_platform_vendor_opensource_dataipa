@@ -248,4 +248,15 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 bool ipa_be_iface_is_bridge(uint32_t iface_num);
 bool ipa_be_iface_is_vlan_over(uint32_t vlan_iface, uint32_t parent_iface);
 
+enum ipa_be_topo {
+	IPA_BE_TOPO_UL,
+	IPA_BE_TOPO_UL_STACKED,
+	IPA_BE_TOPO_DL,
+	IPA_BE_TOPO_DL_STACKED,
+	IPA_BE_TOPO_INVALID,
+};
+
+enum ipa_be_topo ipa_be_classify_topology(uint32_t flow_if, uint32_t flow_top_if,
+					  uint32_t return_if, uint32_t return_top_if);
+
 #endif /* _IPA_BE_ */

@@ -1767,6 +1767,22 @@ static int ipa_be_subnet_add_one(int intf_num, enum ipa_ip_type iptype,
 		flt_rule_entry.rule.attrib.u.v6.dst_addr_mask[1] = 0xFFFFFFFF;
 		flt_rule_entry.rule.attrib.u.v6.dst_addr_mask[2] = 0x0;
 		flt_rule_entry.rule.attrib.u.v6.dst_addr_mask[3] = 0x0;
+		/*
+		 * Also require SRC in the same /64. LAN2LAN traffic always has a
+		 * LAN source, so this is lossless. WAN DL traffic has a remote
+		 * source outside the LAN prefix and will now miss this rule and
+		 * fall through to the eth-backhaul catchall for CT/NAT offload,
+		 * rather than being mis-routed locally via PASS_TO_ROUTING.
+		 */
+		flt_rule_entry.rule.attrib.attrib_mask |= IPA_FLT_SRC_ADDR;
+		flt_rule_entry.rule.attrib.u.v6.src_addr[0] = pfx[0];
+		flt_rule_entry.rule.attrib.u.v6.src_addr[1] = pfx[1];
+		flt_rule_entry.rule.attrib.u.v6.src_addr[2] = 0x0;
+		flt_rule_entry.rule.attrib.u.v6.src_addr[3] = 0x0;
+		flt_rule_entry.rule.attrib.u.v6.src_addr_mask[0] = 0xFFFFFFFF;
+		flt_rule_entry.rule.attrib.u.v6.src_addr_mask[1] = 0xFFFFFFFF;
+		flt_rule_entry.rule.attrib.u.v6.src_addr_mask[2] = 0x0;
+		flt_rule_entry.rule.attrib.u.v6.src_addr_mask[3] = 0x0;
 	}
 
 	memcpy(&tbl->rules[0], &flt_rule_entry, sizeof(struct ipa_flt_rule_add));
@@ -6179,8 +6195,7 @@ retry:
 			flt_rule_entry.rule.attrib.attrib_mask |= IPA_FLT_VLAN_ID;
 			flt_rule_entry.rule.attrib.vlan_id = wan_vlan & 0x0FFF;
 		}
-		flt_rule_entry.flt_rule_category =
-			IPA_FLT_RULE_CAT_ETH_BH_CATCHALL;
+		flt_rule_entry.flt_rule_category = IPA_FLT_RULE_CAT_ETH_BH_CATCHALL;
 
 		memcpy(&flt_table->rules[0], &flt_rule_entry,
 		       sizeof(flt_rule_entry));
@@ -6691,30 +6706,38 @@ EXPORT_SYMBOL(ipa_be_handle_wan_up);
 
 /**
  * ipa_be_handle_wan_down() - Remove WAN filtering rules installed by ipa_be_handle_wan_up
- * @pdn_iface: Interface passed as first arg to ipa_be_handle_wan_up
- * @client_iface: Interface passed as second arg to ipa_be_handle_wan_up
- * @ip_type: IP type (IPA_IP_v4 or IPA_IP_v6)
+ * @pdn_iface: Same as the pdn_iface passed to ipa_be_handle_wan_up().
+ *             For downlink (is_eth_bh_downlink=true):  WAN interface.
+ *             For uplink  (is_eth_bh_downlink=false): LAN client interface.
+ * @client_iface: Same as the client_iface passed to ipa_be_handle_wan_up().
+ *                Unused for downlink.  For uplink: the WAN (PDN) interface.
+ * @ip_type: IPA_IP_v4 or IPA_IP_v6
+ * @is_eth_bh_downlink: true  -> remove/deref the shared per-WAN DL catch-all rule
+ *                               (WAN-VLAN match, DST_NAT, LAN routing table);
+ *                               the UL pair list is not touched.
+ *                      false -> deref/remove the shared per-physical-pipe UL rule
+ *                               (match-all, SRC_NAT, WAN routing table).
  *
- * For eth-backhaul, ipa_be.c calls this twice per connection teardown:
- *   wan_down(pdn_iface, client_iface)  - pdn_iface is the WAN iface; no uplink
- *                                        pair carries WAN as pdn, so !found ->
- *                                        removes the shared DL catch-all ref.
- *   wan_down(client_iface, pdn_iface)  - client_iface is the LAN iface; the
- *                                        uplink pair was installed with pdn=LAN,
- *                                        so found -> removes UPLINK rule.
+ * Use an explicit flag rather than relying on argument order so that
+ * UL_STACKED callers (pdn_iface == client_iface) can distinguish the
+ * two teardown calls despite carrying identical arguments.
  *
  * Return: 0 on success, negative errno on failure
  */
 int ipa_be_handle_wan_down(
 	int pdn_iface,
 	int client_iface,
-	enum ipa_ip_type ip_type)
+	enum ipa_ip_type ip_type,
+	bool is_eth_bh_downlink)
 {
 	struct ipa_uplink_pair *pair, *tmp;
 	bool found = false;
 
-	IPA_BE_DBG("WAN down for pdn_iface %d client_iface %d ip_type %d\n",
-		pdn_iface, client_iface, ip_type);
+	IPA_BE_DBG("WAN down for pdn_iface %d client_iface %d ip_type %d is_eth_bh_downlink %d\n",
+		pdn_iface, client_iface, ip_type, is_eth_bh_downlink);
+
+	if (is_eth_bh_downlink)
+		return ipa_be_eth_bh_remove_dl_catchall(pdn_iface, ip_type);
 
 	spin_lock_bh(&ipa_uplink_lock);
 	list_for_each_entry_safe(pair, tmp, &ipa_uplink_pairs_list, node) {
@@ -6740,8 +6763,10 @@ int ipa_be_handle_wan_down(
 	}
 	spin_unlock_bh(&ipa_uplink_lock);
 
-	if (!found)
-		return ipa_be_eth_bh_remove_dl_catchall(pdn_iface, ip_type);
+	if (!found) {
+		IPA_BE_DBG("No UL pair found for pdn %d ip_type %d\n", pdn_iface, ip_type);
+		return 0;
+	}
 
 	IPA_BE_DBG("Deleting WAN uplink filter rules for pdn_iface %d, IP type %d\n",
 		pdn_iface, ip_type);

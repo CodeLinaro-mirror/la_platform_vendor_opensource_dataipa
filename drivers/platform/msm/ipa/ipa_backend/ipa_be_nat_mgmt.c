@@ -196,6 +196,11 @@ struct ipv6_ct_entry {
 
 	/* Populated only for the NAT kinds. See struct ipv6_nat_info. */
 	struct ipv6_nat_info nat;
+
+	/* Canonical swap direction decided at add time; reused at delete so we
+	 * do not call ipa_be_classify_topology() again when netdevs may be gone.
+	 */
+	bool swap_src_dest;
 };
 
 /* The __be32[4] IPv6 addresses of the ECM messages, as the two host-order
@@ -2581,15 +2586,18 @@ int ipa_be_add_v6_ct_entry(struct ipa_ipv6_rule_create_msg v6_msg, int pdn_iface
 			if (ret)
 				goto cleanup;
 		} else {
-			/*
-			 * LAN2WAN: Uplink (return side is the top/WAN interface)
-			 * keeps flow_ip as src; Downlink (return side is not the
-			 * top interface) swaps so return_ip (the LAN side) becomes
-			 * src. Mirrors the pre-v7.0 ipv6ct_convert_to_ipa_rule()
-			 * orientation so src/dest ordering stays version-independent.
-			 */
-			swap_src_dest = (v6_msg.conn_rule.return_interface_num !=
-					 v6_msg.conn_rule.return_top_interface_num);
+			enum ipa_be_topo topo = ipa_be_classify_topology(
+				v6_msg.conn_rule.flow_interface_num,
+				v6_msg.conn_rule.flow_top_interface_num,
+				v6_msg.conn_rule.return_interface_num,
+				v6_msg.conn_rule.return_top_interface_num);
+			if (topo == IPA_BE_TOPO_INVALID) {
+				IPA_BE_ERR("Unable to classify IPv6 CT flow topology\n");
+				ret = -EINVAL;
+				goto cleanup;
+			}
+			swap_src_dest = (topo == IPA_BE_TOPO_DL ||
+					 topo == IPA_BE_TOPO_DL_STACKED);
 		}
 	}
 
@@ -2800,6 +2808,7 @@ int ipa_be_add_v6_ct_entry(struct ipa_ipv6_rule_create_msg v6_msg, int pdn_iface
 		ipa_be_cum_assign(all_pkts_counter);
 		ipv6_ct_populate_topology(&NatBase->m_cache[cache_idx].ipv6_ct,
 					  &v6_msg, pdn_iface, flow_kind);
+		NatBase->m_cache[cache_idx].ipv6_ct.swap_src_dest = swap_src_dest;
 	} else {
 		/* Legacy path (< IPA v7.0): single ALLOW_ALL entry, no counter allocation.
 		 * A NAT flow cannot reach here — ipa_be_v6_nat_offloadable() refuses
@@ -2831,6 +2840,7 @@ int ipa_be_add_v6_ct_entry(struct ipa_ipv6_rule_create_msg v6_msg, int pdn_iface
 		}
 		ipv6_ct_populate_topology(&NatBase->m_cache[cache_idx].ipv6_ct,
 					  &v6_msg, pdn_iface, flow_kind);
+		NatBase->m_cache[cache_idx].ipv6_ct.swap_src_dest = swap_src_dest;
 	}
 
 	goto cleanup;
@@ -3950,6 +3960,78 @@ int find_ipv6_ct_entry(uint64_t src_ipv6_msb, uint64_t src_ipv6_lsb,
 	return found_idx;
 }
 
+/*
+ * Find an IPv6 CT cache entry using immutable add-time data.
+ * Takes NatBase->cache_lock internally. The returned index is not protected
+ * after return; v6 flow add/delete are serialized by the caller.
+ *
+ * Primary key: flow_rule_id (non-zero ECM rule ID assigned at add time).
+ * Fallback: original ECM tuple stored in orig_flow_ip / orig_return_ip /
+ *           orig_flow_ident / orig_return_ident (all network byte order).
+ *
+ * Using add-time data avoids calling ipa_be_classify_topology() at delete
+ * time when the bridge or VLAN relationship may have already changed.
+ */
+static int find_ipv6_ct_entry_by_original_tuple(uint64_t src_ipv6_msb,
+						uint64_t src_ipv6_lsb,
+						uint64_t dest_ipv6_msb,
+						uint64_t dest_ipv6_lsb,
+						uint16_t src_port,
+						uint16_t dest_port,
+						uint8_t protocol,
+						uint32_t flow_rule_id)
+{
+	int cnt;
+	int found_idx = -1;
+
+	mutex_lock(&NatBase->cache_lock);
+
+	for (cnt = 0; cnt < NatBase->m_maxEntries; cnt++) {
+		struct ipv6_ct_entry *e = &NatBase->m_cache[cnt].ipv6_ct;
+		uint64_t orig_src_msb, orig_src_lsb, orig_dst_msb, orig_dst_lsb;
+		uint16_t orig_src_port, orig_dst_port;
+
+		if (!NatBase->m_cache[cnt].m_enabled ||
+		    NatBase->m_cache[cnt].m_type != IPA_IP_v6)
+			continue;
+
+		if (NatBase->m_cache[cnt].m_protocol != protocol)
+			continue;
+
+		/* Primary: match by immutable flow_rule_id when available. */
+		if (flow_rule_id && e->flow_rule_id == flow_rule_id) {
+			found_idx = cnt;
+			break;
+		}
+
+		/* Fallback: match using original ECM tuple (network order). */
+		orig_src_msb  = ((__u64)ntohl(e->orig_flow_ip[0]) << 32) |
+				 ntohl(e->orig_flow_ip[1]);
+		orig_src_lsb  = ((__u64)ntohl(e->orig_flow_ip[2]) << 32) |
+				 ntohl(e->orig_flow_ip[3]);
+		orig_dst_msb  = ((__u64)ntohl(e->orig_return_ip[0]) << 32) |
+				 ntohl(e->orig_return_ip[1]);
+		orig_dst_lsb  = ((__u64)ntohl(e->orig_return_ip[2]) << 32) |
+				 ntohl(e->orig_return_ip[3]);
+		orig_src_port = ntohs(e->orig_flow_ident);
+		orig_dst_port = ntohs(e->orig_return_ident);
+
+		if (orig_src_msb  == src_ipv6_msb  &&
+		    orig_src_lsb  == src_ipv6_lsb  &&
+		    orig_dst_msb  == dest_ipv6_msb  &&
+		    orig_dst_lsb  == dest_ipv6_lsb  &&
+		    orig_src_port == src_port        &&
+		    orig_dst_port == dest_port) {
+			found_idx = cnt;
+			break;
+		}
+	}
+
+	mutex_unlock(&NatBase->cache_lock);
+
+	return found_idx;
+}
+
 /* Helper function to store IPv6 CT entry in cache. Caller holds cache_lock, so
  * that a capacity decision taken under the same acquisition still holds when the
  * slot is claimed — see ipa_be_v6_admit_locked().
@@ -4155,21 +4237,20 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 	 * Find and delete the forward IPv6 CT entry.
 	 *
 	 * Reached for pre-v7.0 LAN2LAN/LAN2WAN and for v7.0+ LAN2WAN (v7.0+
-	 * LAN2LAN already returned above via its own canonical swap). For
-	 * v7.0+ LAN2WAN, mirror the same Uplink/Downlink-based swap applied
-	 * on the add path so the cache lookup key matches what was stored.
+	 * LAN2LAN already returned above via its own canonical swap). For v7.0+
+	 * match by the immutable add-time data (flow_rule_id primary, original
+	 * ECM tuple fallback) so teardown never depends on live netdev state.
 	 */
-	if (ipa_ver >= IPA_HW_v7_0 &&
-	    msg->conn_rule.return_interface_num != msg->conn_rule.return_top_interface_num) {
-		/* Downlink LAN2WAN: return_ip is the stored src (swap). */
-		cache_idx = find_ipv6_ct_entry(dest_ipv6_msb, dest_ipv6_lsb,
-					       src_ipv6_msb, src_ipv6_lsb,
-					       dest_port, src_port, tuple->protocol);
-	} else {
+	if (ipa_ver >= IPA_HW_v7_0)
+		cache_idx = find_ipv6_ct_entry_by_original_tuple(
+				src_ipv6_msb, src_ipv6_lsb,
+				dest_ipv6_msb, dest_ipv6_lsb,
+				src_port, dest_port, tuple->protocol,
+				tuple->flow_rule_id);
+	else
 		cache_idx = find_ipv6_ct_entry(src_ipv6_msb, src_ipv6_lsb,
 					       dest_ipv6_msb, dest_ipv6_lsb,
 					       src_port, dest_port, tuple->protocol);
-	}
 
 	if (cache_idx >= 0) {
 		int pdn_iface;

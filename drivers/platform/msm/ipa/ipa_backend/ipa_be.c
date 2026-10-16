@@ -658,14 +658,6 @@ bool ipa_be_iface_is_bridge(uint32_t iface_num)
 	return ret;
 }
 
-enum ipa_be_topo {
-	IPA_BE_TOPO_UL,
-	IPA_BE_TOPO_UL_STACKED,
-	IPA_BE_TOPO_DL,
-	IPA_BE_TOPO_DL_STACKED,
-	IPA_BE_TOPO_INVALID,
-};
-
 /*
  * Classifies the flow/return interface quadrant into a topology once, so
  * callers branch on the cached result instead of re-running
@@ -673,8 +665,8 @@ enum ipa_be_topo {
  * dev_get_by_index() + dev_put() pair) for the same quadrant repeatedly
  * on the create/destroy rule paths.
  */
-static enum ipa_be_topo ipa_be_classify_topology(uint32_t flow_if, uint32_t flow_top_if,
-						  uint32_t return_if, uint32_t return_top_if)
+enum ipa_be_topo ipa_be_classify_topology(uint32_t flow_if, uint32_t flow_top_if,
+					  uint32_t return_if, uint32_t return_top_if)
 {
 	if (return_if == return_top_if)
 		return IPA_BE_TOPO_UL;
@@ -3095,7 +3087,7 @@ failed_ret:
 				ipa_be_delete_mtu_rule(client_iface, pdn_iface, IPA_IP_v4);
 				/* fallthrough */
 			case V4_ETH_STEP_WAN_UP_UPLINK:
-				ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v4);
+				ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v4, false);
 				/* fallthrough */
 			case V4_ETH_STEP_BACKHAUL_RULE_FALSE:
 				if (wan_route_added)
@@ -3109,7 +3101,7 @@ failed_ret:
 				ipa_be_mapping_deref_and_delete(wan_ip, lan2lan, NULL);
 				/* fallthrough */
 			case V4_ETH_STEP_WAN_UP_DOWNLINK:
-				ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v4);
+				ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v4, true);
 				/* fallthrough */
 			case V4_ETH_STEP_LAN_MAPPING_ROUTE:
 				if (lan_route_added)
@@ -3595,7 +3587,7 @@ failed_ret:
 				ipa_be_delete_mtu_rule(client_iface, pdn_iface, IPA_IP_v6);
 				/* fallthrough */
 			case V6_ETH_STEP_WAN_UP_UPLINK:
-				ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v6);
+				ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v6, false);
 				/* fallthrough */
 			case V6_ETH_STEP_BACKHAUL_RULE_FALSE:
 				if (wan_route_added)
@@ -3609,7 +3601,7 @@ failed_ret:
 				ipa_be_mapping_deref_and_delete(wan_ip_ptr, lan2lan, NULL);
 				/* fallthrough */
 			case V6_ETH_STEP_WAN_UP_DOWNLINK:
-				ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v6);
+				ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v6, true);
 				/* fallthrough */
 			case V6_ETH_STEP_LAN_MAPPING_ROUTE:
 				if (lan_route_added)
@@ -4064,10 +4056,10 @@ void ipa_ipv4_destroy_rule(struct ipa_ipv4_rule_destroy_msg *msg)
 				ipa_be_wan_catchall_release(pdn_iface, IPA_IP_v4);
 			}
 
-			if (ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v4) != 0)
+			if (ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v4, true) != 0)
 				IPA_BE_ERR("Failed to delete WAN filter for pdn %d, client %d\n",
 					pdn_iface, client_iface);
-			if (ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v4) != 0)
+			if (ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v4, false) != 0)
 				IPA_BE_ERR("Failed to delete WAN filter for pdn %d, client %d\n",
 					client_iface, pdn_iface);
 
@@ -4374,10 +4366,10 @@ void ipa_ipv6_destroy_rule(struct ipa_ipv6_rule_destroy_msg *msg)
 				}
 			}
 
-			if (ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v6) != 0)
+			if (ipa_be_handle_wan_down(pdn_iface, client_iface, IPA_IP_v6, true) != 0)
 				IPA_BE_ERR("Failed to delete WAN filter for pdn %d, client %d\n",
 					pdn_iface, client_iface);
-			if (ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v6) != 0)
+			if (ipa_be_handle_wan_down(client_iface, pdn_iface, IPA_IP_v6, false) != 0)
 				IPA_BE_ERR("Failed to delete WAN filter for pdn %d, client %d\n",
 					client_iface, pdn_iface);
 
