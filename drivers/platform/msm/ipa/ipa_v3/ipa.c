@@ -1754,7 +1754,9 @@ static void ipa3_release_qos_cache_slot(void)
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 }
 
-static int ipa3_save_qos_params(struct ipa_ioc_qos_config *qos_param)
+static int ipa3_save_qos_params(struct ipa_ioc_qos_config *qos_param,
+				struct ipa3_qos_hw_rule *rules,
+				uint16_t num_rules)
 {
 	struct ipa3_qos_config_node *new_node, *pos;
 
@@ -1764,10 +1766,17 @@ static int ipa3_save_qos_params(struct ipa_ioc_qos_config *qos_param)
 		/* The ADD path reserved a cache slot for this node; give it
 		 * back since no node will be inserted. */
 		ipa3_release_qos_cache_slot();
+		/* No node to hang the installed rules off; remove them. */
+		if (num_rules)
+			ipa_be_qos_discard_rules(rules, num_rules);
+		kfree(rules);
 		return -ENOMEM;
 	}
 
 	new_node->config = *qos_param;
+	/* kmalloc, not kzalloc — initialise explicitly. */
+	new_node->rules = rules;
+	new_node->num_rules = num_rules;
 
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	new_node->qos_id = ++ipa3_ctx->qos_id_counter;
@@ -1795,6 +1804,31 @@ inserted:
 	qos_param->qos_id = new_node->qos_id;
 
 	return 0;
+}
+
+/* Release a node's per-rule proc_ctx references and drop the rule array.
+ * The backend normally drains these before the node is freed (rules == NULL by
+ * then, so this is a no-op); it is the fallback for teardown paths that free a
+ * node directly. config mirrors rules[0], so iterating rules[] releases that
+ * one exactly once. */
+static void ipa3_qos_node_release_rules(struct ipa3_qos_config_node *node)
+{
+	uint16_t i;
+
+	if (!node->num_rules) {
+		/* Install-time alloc failure: the mirror is the only record. */
+		if (node->config.proc_ctx_hdl)
+			__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+	} else {
+		for (i = 0; i < node->num_rules; i++)
+			if (node->rules[i].proc_ctx_hdl)
+				__ipa3_release_hdr_proc_ctx(node->rules[i].proc_ctx_hdl);
+	}
+	kfree(node->rules);
+	node->rules = NULL;
+	node->num_rules = 0;
+	node->config.qos_rule_hdl = 0;
+	node->config.proc_ctx_hdl = 0;
 }
 
 static int ipa3_delete_qos_params(struct ipa_ioc_qos_config *qos_param)
@@ -1839,8 +1873,7 @@ static int ipa3_delete_qos_params(struct ipa_ioc_qos_config *qos_param)
 			}
 			IPADBG("refcount dropped to 0, deleting cache node.\n");
 			list_del(&node->list);
-			if (node->config.proc_ctx_hdl)
-				__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+			ipa3_qos_node_release_rules(node);
 			kfree(node);
 			ipa3_ctx->num_qos_configs--;
 			IPADBG("Stored qos configs count now: %d\n", ipa3_ctx->num_qos_configs);
@@ -1862,8 +1895,7 @@ static void ipa3_flush_qos_params(void)
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry_safe(node, tmp, &ipa3_ctx->qos_config_list, list) {
 		list_del(&node->list);
-		if (node->config.proc_ctx_hdl)
-			__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+		ipa3_qos_node_release_rules(node);
 		kfree(node);
 	}
 	ipa3_ctx->num_qos_configs = 0;
@@ -1902,6 +1934,9 @@ static int ipa3_send_qos_param_msg(unsigned long usr_param)
 	struct ipa_ioc_qos_config *qos_param;
 	struct ipa_msg_meta msg_meta;
 	void *buff;
+	/* Ownership moves to the cache node in ipa3_save_qos_params(). */
+	struct ipa3_qos_hw_rule *qos_rules = NULL;
+	uint16_t num_qos_rules = 0;
 
 	IPADBG("Received ioctl qos\n");
 	memset(&msg_meta, 0, sizeof(msg_meta));
@@ -1982,13 +2017,21 @@ static int ipa3_send_qos_param_msg(unsigned long usr_param)
 		ipa3_ctx->num_qos_configs++;
 		mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
-		retval = ipa_be_install_qos_route_rule(qos_param);
+		/* Catch-all filters are flow-gated here: only clients that
+		 * already have a live matching flow get a rule, found by
+		 * scanning the NAT/CT cache. Filters that name a MAC or dst IP
+		 * install unchanged. A filter with no matching flow yet stays
+		 * dormant and installs on its next matching flow. */
+		retval = ipa_be_install_qos_route_rule_at_add(qos_param,
+							      &qos_rules,
+							      &num_qos_rules);
 		if (retval) {
 			IPAERR("ipa_be_install_qos_rules failed: %d\n", retval);
 			/* No cache node will be created; release the slot
 			 * reserved above so a failing ADD does not permanently
 			 * consume cap headroom. */
 			ipa3_release_qos_cache_slot();
+			kfree(qos_rules);
 			kfree(qos_param);
 			return retval;
 		}
@@ -2055,7 +2098,7 @@ static int ipa3_send_qos_param_msg(unsigned long usr_param)
 	}
 
 	if (qos_param->qos_param_evt_type == IPA_QOS_PARAM_ADD_EVENT)
-		ipa3_save_qos_params(qos_param);
+		ipa3_save_qos_params(qos_param, qos_rules, num_qos_rules);
 	else if (qos_param->qos_param_evt_type == IPA_QOS_PARAM_DELETE_EVENT)
 		ipa3_delete_qos_params(qos_param);
 	else if (qos_param->qos_param_evt_type == IPA_QOS_PARAM_FLUSH_EVENT)
@@ -17413,8 +17456,7 @@ static void __exit ipa_module_exit(void)
 
 		list_for_each_entry_safe(node, tmp, &ipa3_ctx->qos_config_list, list) {
 			list_del(&node->list);
-			if (node->config.proc_ctx_hdl)
-				__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+			ipa3_qos_node_release_rules(node);
 			kfree(node);
 		}
 	}

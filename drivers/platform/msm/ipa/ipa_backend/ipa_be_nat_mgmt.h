@@ -199,4 +199,12 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 /* Teardown IPA-accelerated flows on iface disconnect; online is a no-op. */
 void ipa_be_signal_iface_offline(int iface_idx);
 void ipa_be_signal_iface_online(int iface_idx);
+
+/* Collect the LAN clients that currently have a live flow matching @qos_cfg, so
+ * a QoS filter added mid-session installs immediately instead of waiting for the
+ * next flow-create. Returns the count written to @out, or negative errno.
+ * Takes only the NAT/CT locks and returns with them released — the caller acts
+ * on the result outside them (no NAT-lock -> QoS/clientdb-lock edge). */
+int ipa_be_qos_collect_flow_clients(const struct ipa_ioc_qos_config *qos_cfg,
+				    uint32_t (*out)[4], int max);
 #endif /* _IPA_BE_NAT_MGMT_ */

@@ -1684,6 +1684,65 @@ static int ipa3_proc_ctx_open(struct inode *inode, struct file *file)
 	return single_open(file, ipa3_read_proc_ctx, inode->i_private);
 }
 
+static void ipa3_qos_rules_print_addr(struct seq_file *seq, uint8_t ip_type,
+				      const uint32_t *addr)
+{
+	/* client_addr is copied from ClientDB, already in network byte order */
+	if (ip_type == IPA_IP_v6)
+		seq_printf(seq, "%pI6c", addr);
+	else
+		seq_printf(seq, "%pI4", addr);
+}
+
+/*
+ * seq: seq_file descriptor
+ * v: Unused parameter, required by the seq_file show/read signature.
+ */
+static int ipa3_read_qos_rules(struct seq_file *seq, void *v)
+{
+	struct ipa3_qos_config_node *node;
+	int nodes = 0;
+	uint16_t i;
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
+		seq_printf(seq,
+			   "qos_id:%u ip:%s tc:%u proto:%u dscp_mark:%u refcount:%u primary_rt_hdl:%u rules:%u\n",
+			   node->qos_id,
+			   node->config.ip_type == IPA_IP_v6 ? "v6" : "v4",
+			   node->config.traffic_class, node->config.protocol,
+			   node->config.dscp_mark_val, node->refcount,
+			   node->config.qos_rule_hdl, node->num_rules);
+
+		for (i = 0; i < node->num_rules; i++) {
+			seq_printf(seq, "  [%u] client:", i);
+			ipa3_qos_rules_print_addr(seq, node->rules[i].ip_type,
+						  node->rules[i].client_addr);
+			seq_printf(seq, " rt_hdl:%u proc_ctx_hdl:%u\n",
+				   node->rules[i].rule_hdl,
+				   node->rules[i].proc_ctx_hdl);
+		}
+
+		/* Installed but untracked (rules[] alloc failed): only the mirror is known. */
+		if (!node->num_rules && node->config.qos_rule_hdl)
+			seq_printf(seq, "  [-] client:untracked rt_hdl:%u proc_ctx_hdl:%u\n",
+				   node->config.qos_rule_hdl,
+				   node->config.proc_ctx_hdl);
+		nodes++;
+	}
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	if (!nodes)
+		seq_puts(seq, "No QoS filters configured\n");
+
+	return 0;
+}
+
+static int ipa3_qos_rules_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ipa3_read_qos_rules, inode->i_private);
+}
+
 /*
  * seq: seq_file descriptor
  * v: Unused parameter, required by the seq_file show/read signature.
@@ -5272,6 +5331,13 @@ static const struct ipa3_debugfs_file debugfs_files[] = {
 		"proc_ctx", IPA_READ_ONLY_MODE, NULL, {
 			.read = seq_read,
 			.open = ipa3_proc_ctx_open,
+			.llseek = seq_lseek,
+			.release = single_release,
+		}
+	}, {
+		"qos_rules", IPA_READ_ONLY_MODE, NULL, {
+			.read = seq_read,
+			.open = ipa3_qos_rules_open,
 			.llseek = seq_lseek,
 			.release = single_release,
 		}

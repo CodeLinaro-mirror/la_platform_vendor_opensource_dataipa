@@ -4658,6 +4658,167 @@ static void ipa_be_v6_fill_sync_tuple(struct ipa_ipv6_conn_sync *cs,
 	ipa_be_v6_fill_sync_xlate(cs, e);
 }
 
+/* Has @addr already been collected into the first @n entries of @out? The same
+ * client typically has many live flows, and each would otherwise be reported
+ * separately. */
+static bool ipa_be_qos_addr_seen(uint32_t (*out)[4], int n,
+				 const uint32_t *addr)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (!memcmp(out[i], addr, sizeof(uint32_t) * 4))
+			return true;
+	}
+	return false;
+}
+
+/**
+ * ipa_be_qos_collect_flow_clients() - Find the LAN clients that currently have
+ * a live flow matching a QoS filter.
+ *
+ * @qos_cfg: the QoS filter whose L4 criteria (protocol, src/dst port ranges)
+ *           the flows must match.
+ * @out:     [out] caller-provided array to fill with client addresses, each in
+ *           the same layout and byte order as ip_addr_t / clientdb's
+ *           mapping.address (i.e. network order, as taken from the flow
+ *           message) so the caller can compare them directly.
+ * @max:     capacity of @out.
+ *
+ * Walks the NAT (v4) or CT (v6) cache for enabled entries whose tuple matches
+ * @qos_cfg and collects the client-side address of each, de-duplicated. This is
+ * what lets a filter added while traffic is already flowing install immediately
+ * instead of waiting for the next flow-create message to arrive.
+ *
+ * Locking: takes ipa_be_nat_mgmt_lock and the relevant cache_lock, and takes
+ * NOTHING else — in particular not ipa_client_db_lock or msg_qos_param_lock.
+ * It collects into @out and returns with all locks released, so the caller acts
+ * on the result outside them. That deliberately avoids creating a lock-graph
+ * edge from the NAT cache locks to the QoS/clientdb locks.
+ *
+ * Because clientdb cannot be consulted here (that would be exactly such an
+ * edge), the v6 path cannot tell which side of a CT entry is the LAN client:
+ * unlike v4 there is no private/target distinction, and a flow may have been
+ * opened from either side. Both endpoints are therefore collected as
+ * candidates. Over-collecting is safe: the caller intersects the set with the
+ * active clients, so a WAN peer address simply matches no client and installs
+ * nothing.
+ *
+ * Return: number of addresses written to @out (0 if none), or negative errno.
+ *         -ENODEV if the relevant cache is not initialised yet.
+ */
+int ipa_be_qos_collect_flow_clients(const struct ipa_ioc_qos_config *qos_cfg,
+				    uint32_t (*out)[4], int max)
+{
+	int n = 0, i;
+
+	if (!qos_cfg || !out || max <= 0)
+		return -EINVAL;
+
+	if (qos_cfg->ip_type == IPA_IP_v4) {
+		mutex_lock(&ipa_be_nat_mgmt_lock);
+		if (!nat_app || !nat_app->cache) {
+			mutex_unlock(&ipa_be_nat_mgmt_lock);
+			IPA_BE_DBG("v4 NAT cache not initialised; no ADD-time scan\n");
+			return -ENODEV;
+		}
+
+		mutex_lock(&nat_app->cache_lock);
+		for (i = 0; i < nat_app->max_entries && n < max; i++) {
+			nat_table_entry *e = &nat_app->cache[i];
+			uint32_t addr[4] = {0};
+
+			if (!e->enabled || e->private_ip == 0)
+				continue;
+			/*
+			 * private_* is the LAN client side and target_* the WAN
+			 * peer, which is exactly the client/peer split the
+			 * filter's dst_port/src_port describe.
+			 */
+			if (!ipa_be_qos_tuple_matches(qos_cfg, e->private_port,
+						      e->target_port,
+						      e->protocol))
+				continue;
+
+			/* Cache is host order; clientdb keeps network order. */
+			addr[0] = htonl(e->private_ip);
+			if (ipa_be_qos_addr_seen(out, n, addr))
+				continue;
+			memcpy(out[n], addr, sizeof(addr));
+			n++;
+		}
+		mutex_unlock(&nat_app->cache_lock);
+		mutex_unlock(&ipa_be_nat_mgmt_lock);
+
+	} else if (qos_cfg->ip_type == IPA_IP_v6) {
+		mutex_lock(&ipa_be_nat_mgmt_lock);
+		if (!NatBase || !NatBase->m_cache) {
+			mutex_unlock(&ipa_be_nat_mgmt_lock);
+			IPA_BE_DBG("v6 CT cache not initialised; no ADD-time scan\n");
+			return -ENODEV;
+		}
+
+		mutex_lock(&NatBase->cache_lock);
+		for (i = 0; i < NatBase->m_maxEntries && n < max; i++) {
+			struct NatEntryBase *e = &NatBase->m_cache[i];
+			struct ipv6_ct_entry *c = &e->ipv6_ct;
+			uint32_t src[4], dst[4];
+			bool src_is_client, dst_is_client;
+
+			if (!e->m_enabled || e->m_type != IPA_IP_v6)
+				continue;
+
+			/* Try both orientations; see the note above on why the
+			 * client side cannot be determined here. */
+			src_is_client = ipa_be_qos_tuple_matches(qos_cfg,
+								 c->src_port,
+								 c->dest_port,
+								 e->m_protocol);
+			dst_is_client = ipa_be_qos_tuple_matches(qos_cfg,
+								 c->dest_port,
+								 c->src_port,
+								 e->m_protocol);
+			if (!src_is_client && !dst_is_client)
+				continue;
+
+			/* 64-bit halves are host order; rebuild network-order
+			 * words to match clientdb's layout. */
+			src[0] = htonl((uint32_t)(c->src_ipv6_msb >> 32));
+			src[1] = htonl((uint32_t)c->src_ipv6_msb);
+			src[2] = htonl((uint32_t)(c->src_ipv6_lsb >> 32));
+			src[3] = htonl((uint32_t)c->src_ipv6_lsb);
+			dst[0] = htonl((uint32_t)(c->dest_ipv6_msb >> 32));
+			dst[1] = htonl((uint32_t)c->dest_ipv6_msb);
+			dst[2] = htonl((uint32_t)(c->dest_ipv6_lsb >> 32));
+			dst[3] = htonl((uint32_t)c->dest_ipv6_lsb);
+
+			if (src_is_client && n < max &&
+			    !ipa_be_qos_addr_seen(out, n, src)) {
+				memcpy(out[n], src, sizeof(src));
+				n++;
+			}
+			if (dst_is_client && n < max &&
+			    !ipa_be_qos_addr_seen(out, n, dst)) {
+				memcpy(out[n], dst, sizeof(dst));
+				n++;
+			}
+		}
+		mutex_unlock(&NatBase->cache_lock);
+		mutex_unlock(&ipa_be_nat_mgmt_lock);
+
+	} else {
+		return -EINVAL;
+	}
+
+	if (n == max)
+		IPA_BE_DBG("ADD-time flow scan hit the %d-client cap; the rest install on their next flow\n",
+			   max);
+
+	IPA_BE_DBG("ADD-time flow scan: %d candidate client(s) for ip_type %d\n",
+		   n, qos_cfg->ip_type);
+	return n;
+}
+
 /**
  * ipa_sync_ipv6_stats_many_msg() - Synchronize statistics for multiple IPv6 CT connections
  * @ipa_ctx: IPA context
