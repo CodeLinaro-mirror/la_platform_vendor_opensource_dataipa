@@ -2649,6 +2649,10 @@ void apps_ipa_ipsec_err_pkt_rcv_ntfy(void *priv,
 			break;
 		case IPA_IPSEC_ERROR_CODE_ECN_ERROR:
 			atomic_inc(&ipa3_ctx->ipsec->stats.decap_stats[sa_idx].error_code_ecn_error);
+#ifdef CONFIG_IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539
+			if (ipa3_ctx->ipa_hw_type == IPA_HW_v7_0)
+				WARN_ON("QCTDD12782539: ECN exception: Unreliable DSCP bits of the decapsulated packet.\n");
+#endif
 			act = IPA_IPSEC_ERROR_TO_NS_ACTION;
 			xo_status = CRYPTO_INVALID_PACKET_SYNTAX;
 			break;
