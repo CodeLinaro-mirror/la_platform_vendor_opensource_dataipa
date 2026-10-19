@@ -8,6 +8,8 @@
 #include <linux/debugfs.h>
 #include <linux/kernel.h>
 #include <linux/stringify.h>
+#include <linux/completion.h>
+#include <linux/dma-mapping.h>
 #include "ipa_i.h"
 #include "ipa_rm_i.h"
 #include "ipahal_reg.h"
@@ -4017,6 +4019,338 @@ static ssize_t ipa3_read_ipsec_active_sa(struct file *file,
 
 #endif
 
+/* IPA DMA debugfs test - validates mhi_dma_provide_ops functional path */
+
+#define IPA_DMA_DBGFS_BUFF_SZ		16384
+#define IPA_DMA_DBGFS_MAX_PKT_SZ	0xFF00
+#define IPA_DMA_DBGFS_LOOP_ITERS	10
+
+static char dma_test_result[IPA_MAX_MSG_LEN + 1];
+
+static void ipa_dbgfs_dma_async_cb(void *param)
+{
+	complete((struct completion *)param);
+}
+
+static int ipa_dbgfs_dma_do_sync(int size, bool expect_fail,
+				 char *result, int rsz, int *off)
+{
+	static int sync_fill = 1;
+	void *src_va, *dst_va;
+	dma_addr_t src_pa, dst_pa;
+	struct mhi_dma_function_params fn = {0};
+	int rc, i;
+
+	sync_fill++;
+	src_va = dma_alloc_coherent(ipa3_ctx->pdev, size, &src_pa, GFP_KERNEL);
+	if (!src_va) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: alloc src %dB\n", size);
+		return -ENOMEM;
+	}
+	dst_va = dma_alloc_coherent(ipa3_ctx->pdev, size, &dst_pa, GFP_KERNEL);
+	if (!dst_va) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: alloc dst %dB\n", size);
+		dma_free_coherent(ipa3_ctx->pdev, size, src_va, src_pa);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < size; i++)
+		((u8 *)src_va)[i] = (u8)((sync_fill + i) & 0xFF);
+	memset(dst_va, 0, size);
+
+	rc = ipa_mhi_dma_sync_memcpy(dst_pa, src_pa, size, fn);
+
+	if (!expect_fail && rc) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: sync_memcpy sz=%d rc=%d\n", size, rc);
+	} else if (expect_fail && !rc) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: expected failure but sync_memcpy succeeded sz=%d\n", size);
+		rc = -EFAULT;
+	} else if (!rc) {
+		if (memcmp(dst_va, src_va, size)) {
+			*off += scnprintf(result + *off, rsz - *off,
+				"FAIL: data mismatch sync_memcpy sz=%d\n", size);
+			rc = -EFAULT;
+		} else {
+			*off += scnprintf(result + *off, rsz - *off,
+				"PASS: sync_memcpy sz=%d\n", size);
+		}
+	} else {
+		*off += scnprintf(result + *off, rsz - *off,
+			"PASS: sync_memcpy correctly failed sz=%d rc=%d\n", size, rc);
+		rc = 0;
+	}
+
+	dma_free_coherent(ipa3_ctx->pdev, size, dst_va, dst_pa);
+	dma_free_coherent(ipa3_ctx->pdev, size, src_va, src_pa);
+	return rc;
+}
+
+static int ipa_dbgfs_dma_do_async(int size, bool expect_fail,
+				  char *result, int rsz, int *off)
+{
+	static int async_fill = 50;
+	void *src_va, *dst_va;
+	dma_addr_t src_pa, dst_pa;
+	struct completion xfer_done;
+	struct mhi_dma_function_params fn = {0};
+	int rc, i;
+
+	async_fill++;
+	src_va = dma_alloc_coherent(ipa3_ctx->pdev, size, &src_pa, GFP_KERNEL);
+	if (!src_va) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: alloc src %dB\n", size);
+		return -ENOMEM;
+	}
+	dst_va = dma_alloc_coherent(ipa3_ctx->pdev, size, &dst_pa, GFP_KERNEL);
+	if (!dst_va) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: alloc dst %dB\n", size);
+		dma_free_coherent(ipa3_ctx->pdev, size, src_va, src_pa);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < size; i++)
+		((u8 *)src_va)[i] = (u8)((async_fill + i) & 0xFF);
+	memset(dst_va, 0, size);
+
+	init_completion(&xfer_done);
+	rc = ipa_mhi_dma_async_memcpy(dst_pa, src_pa, size, fn,
+				      ipa_dbgfs_dma_async_cb, &xfer_done);
+
+	if (!expect_fail && rc) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: async_memcpy sz=%d rc=%d\n", size, rc);
+	} else if (expect_fail && !rc) {
+		*off += scnprintf(result + *off, rsz - *off,
+			"FAIL: expected failure but async_memcpy succeeded sz=%d\n", size);
+		wait_for_completion(&xfer_done);
+		rc = -EFAULT;
+	} else if (!rc) {
+		wait_for_completion(&xfer_done);
+		if (memcmp(dst_va, src_va, size)) {
+			*off += scnprintf(result + *off, rsz - *off,
+				"FAIL: data mismatch async_memcpy sz=%d\n", size);
+			rc = -EFAULT;
+		} else {
+			*off += scnprintf(result + *off, rsz - *off,
+				"PASS: async_memcpy sz=%d\n", size);
+		}
+	} else {
+		*off += scnprintf(result + *off, rsz - *off,
+			"PASS: async_memcpy correctly failed sz=%d rc=%d\n", size, rc);
+		rc = 0;
+	}
+
+	dma_free_coherent(ipa3_ctx->pdev, size, dst_va, dst_pa);
+	dma_free_coherent(ipa3_ctx->pdev, size, src_va, src_pa);
+	return rc;
+}
+
+static ssize_t ipa3_read_dma_test(struct file *file, char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	int nbytes;
+
+	nbytes = scnprintf(dbg_buff, IPA_MAX_MSG_LEN,
+		"IPA DMA Test (via mhi_dma ops)\n"
+		"Write test number to /sys/kernel/debug/ipa/dma_test:\n"
+		" 1: enable/disable lifecycle\n"
+		" 2: sync memcpy (%d bytes)\n"
+		" 3: async memcpy (%d bytes)\n"
+		" 4: small sync memcpy (4 and 7 bytes)\n"
+		" 5: small async memcpy (4 and 7 bytes)\n"
+		" 6: memcpy before enable (expect fail)\n"
+		" 7: sync memcpy max pkt size (%d bytes)\n"
+		" 8: sync memcpy in loop (%d iters)\n"
+		" 9: async memcpy in loop (%d iters)\n"
+		"\nLast result:\n%s",
+		IPA_DMA_DBGFS_BUFF_SZ, IPA_DMA_DBGFS_BUFF_SZ,
+		IPA_DMA_DBGFS_MAX_PKT_SZ,
+		IPA_DMA_DBGFS_LOOP_ITERS, IPA_DMA_DBGFS_LOOP_ITERS,
+		dma_test_result[0] ? dma_test_result : "(none yet)\n");
+
+	return simple_read_from_buffer(ubuf, count, ppos, dbg_buff, nbytes);
+}
+
+static ssize_t ipa3_write_dma_test(struct file *file,
+				   const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct mhi_dma_function_params fn = {0};
+	s8 test_num = 0;
+	int off = 0;
+	int rc = 0;
+	int ret;
+	int i;
+
+	ret = kstrtos8_from_user(ubuf, count, 0, &test_num);
+	if (ret)
+		return ret;
+
+	memset(dma_test_result, 0, sizeof(dma_test_result));
+	off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+		"Test %d: ", test_num);
+
+	if (test_num < 1 || test_num > 9) {
+		scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"unknown test (valid range: 1-9)\n");
+		return count;
+	}
+
+	rc = ipa_mhi_dma_memcpy_init(fn);
+	if (rc) {
+		scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"FAIL: init rc=%d\n", rc);
+		return count;
+	}
+
+	switch (test_num) {
+	case 1:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"enable/disable\n");
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		rc = ipa_mhi_dma_memcpy_disable(fn);
+		if (rc)
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: disable rc=%d\n", rc);
+		break;
+
+	case 2:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"sync memcpy %dB\n", IPA_DMA_DBGFS_BUFF_SZ);
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		rc = ipa_dbgfs_dma_do_sync(IPA_DMA_DBGFS_BUFF_SZ, false,
+			dma_test_result, IPA_MAX_MSG_LEN, &off);
+		ipa_mhi_dma_memcpy_disable(fn);
+		break;
+
+	case 3:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"async memcpy %dB\n", IPA_DMA_DBGFS_BUFF_SZ);
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		rc = ipa_dbgfs_dma_do_async(IPA_DMA_DBGFS_BUFF_SZ, false,
+			dma_test_result, IPA_MAX_MSG_LEN, &off);
+		ipa_mhi_dma_memcpy_disable(fn);
+		break;
+
+	case 4:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"small sync memcpy 4B+7B\n");
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		rc = ipa_dbgfs_dma_do_sync(4, false, dma_test_result,
+					   IPA_MAX_MSG_LEN, &off);
+		if (!rc)
+			rc = ipa_dbgfs_dma_do_sync(7, false, dma_test_result,
+						   IPA_MAX_MSG_LEN, &off);
+		ipa_mhi_dma_memcpy_disable(fn);
+		break;
+
+	case 5:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"small async memcpy 4B+7B\n");
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		rc = ipa_dbgfs_dma_do_async(4, false, dma_test_result,
+					    IPA_MAX_MSG_LEN, &off);
+		if (!rc)
+			rc = ipa_dbgfs_dma_do_async(7, false, dma_test_result,
+						    IPA_MAX_MSG_LEN, &off);
+		ipa_mhi_dma_memcpy_disable(fn);
+		break;
+
+	case 6:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"memcpy before enable (expect fail)\n");
+		rc = ipa_dbgfs_dma_do_sync(IPA_DMA_DBGFS_BUFF_SZ, true,
+					   dma_test_result, IPA_MAX_MSG_LEN, &off);
+		if (!rc)
+			rc = ipa_dbgfs_dma_do_async(IPA_DMA_DBGFS_BUFF_SZ, true,
+						    dma_test_result,
+						    IPA_MAX_MSG_LEN, &off);
+		break;
+
+	case 7:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"sync memcpy max pkt %dB\n", IPA_DMA_DBGFS_MAX_PKT_SZ);
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		rc = ipa_dbgfs_dma_do_sync(IPA_DMA_DBGFS_MAX_PKT_SZ, false,
+			dma_test_result, IPA_MAX_MSG_LEN, &off);
+		ipa_mhi_dma_memcpy_disable(fn);
+		break;
+
+	case 8:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"sync memcpy loop %d iters\n", IPA_DMA_DBGFS_LOOP_ITERS);
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		for (i = 0; i < IPA_DMA_DBGFS_LOOP_ITERS && !rc; i++)
+			rc = ipa_dbgfs_dma_do_sync(IPA_DMA_DBGFS_BUFF_SZ, false,
+				dma_test_result, IPA_MAX_MSG_LEN, &off);
+		ipa_mhi_dma_memcpy_disable(fn);
+		break;
+
+	case 9:
+		off += scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+			"async memcpy loop %d iters\n", IPA_DMA_DBGFS_LOOP_ITERS);
+		rc = ipa_mhi_dma_memcpy_enable(fn);
+		if (rc) {
+			off += scnprintf(dma_test_result + off,
+				IPA_MAX_MSG_LEN - off, "FAIL: enable rc=%d\n", rc);
+			break;
+		}
+		for (i = 0; i < IPA_DMA_DBGFS_LOOP_ITERS && !rc; i++)
+			rc = ipa_dbgfs_dma_do_async(IPA_DMA_DBGFS_BUFF_SZ, false,
+				dma_test_result, IPA_MAX_MSG_LEN, &off);
+		ipa_mhi_dma_memcpy_disable(fn);
+		break;
+	}
+
+	ipa_mhi_dma_memcpy_destroy(fn);
+
+	scnprintf(dma_test_result + off, IPA_MAX_MSG_LEN - off,
+		"Overall: %s\n", rc ? "FAIL" : "PASS");
+
+	return count;
+}
+
 static const struct ipa3_debugfs_file debugfs_files[] = {
 	{
 		"gen_reg", IPA_READ_ONLY_MODE, NULL, {
@@ -4285,6 +4619,11 @@ static const struct ipa3_debugfs_file debugfs_files[] = {
 	}, {
 		"uc_act_table", IPA_READ_ONLY_MODE, NULL, {
 			.read = ipa3_read_uc_act_tbl,
+		}
+	}, {
+		"dma_test", IPA_READ_WRITE_MODE, NULL, {
+			.read = ipa3_read_dma_test,
+			.write = ipa3_write_dma_test,
 		}
 	},
 };
