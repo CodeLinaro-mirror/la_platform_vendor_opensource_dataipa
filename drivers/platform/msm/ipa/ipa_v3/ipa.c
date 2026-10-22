@@ -11071,8 +11071,13 @@ ssize_t ipa3_update_config(const char *buff)
 
 #if IPA_ETH_API_VER >= 4
 		if (strnstr(dbg_buff, "ethqos", strlen(dbg_buff))) {
-			ipa3_ctx->eth_qos = IPA_ETH_QOS_ENABLE;
-			IPADBG("ETH QOS enabled: %d\n", ipa3_ctx->eth_qos);
+			/* ETH QOS pipes are not available in MHI mode */
+			if (ipa3_ctx->ipa_config_is_mhi) {
+				IPAERR("Invalid config: ETH QOS not supported in MHI mode, ignoring ethqos\n");
+			} else {
+				ipa3_ctx->eth_qos = IPA_ETH_QOS_ENABLE;
+				IPADBG("ETH QOS enabled: %d\n", ipa3_ctx->eth_qos);
+			}
 		}
 #endif
 		/* Check Vlan configuration */
@@ -11167,6 +11172,14 @@ ssize_t ipa3_update_config(const char *buff)
 				dbg_buff);
 			return count;
 		}
+
+#if IPA_ETH_API_VER >= 4
+		/* MHI may be set after ethqos was parsed, recheck here */
+		if (ipa3_ctx->ipa_config_is_mhi && ipa3_ctx->eth_qos) {
+			IPAERR("Invalid config: MHI + ETH QOS not supported, disabling ETH QOS\n");
+			ipa3_ctx->eth_qos = 0;
+		}
+#endif
 		pr_info("IPA is loading with %sMHI configuration\n",
 			ipa3_ctx->ipa_config_is_mhi ? "" : "non ");
 	}

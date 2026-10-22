@@ -752,6 +752,8 @@ static int ipa_eth_client_connect_pipe(
 	ret = ipa3_eth_connect(pipe, client_type, inst_id, priority, pipe_idx);
 	if (!ret) {
 		pipe_connected[client_to_pipe_index(client_type)] = true;
+	} else {
+		ipa_eth_pipe_hdl_remove(pipe->pipe_hdl);
 	}
 
 	return ret;
@@ -786,7 +788,7 @@ static int ipa_eth_client_disconnect_pipe(
 
 	if (!pipe_connected[client_to_pipe_index(client_type)]) {
 		IPA_ETH_ERR("client not connected\n");
-		return -EFAULT;
+		return -ENOTCONN;
 	}
 
 	if (pipe->dir == IPA_ETH_PIPE_DIR_TX)
@@ -948,6 +950,11 @@ static int ipa_eth_pm_deregister(struct ipa_eth_client *client)
 	}
 	client_type = client->client_type;
 	inst_id = client->inst_id;
+	if (!atomic_read(&ipa_eth_ctx->client[client_type][inst_id].ref_cnt)) {
+		IPA_ETH_ERR("pm not registered for client %d inst %d\n",
+			client_type, inst_id);
+		return 0;
+	}
 	if (atomic_read(
 		&ipa_eth_ctx->client[client_type][inst_id].ref_cnt)
 		== 1) {
@@ -1012,6 +1019,19 @@ static int ipa_eth_client_conn_pipes_internal(struct ipa_eth_client *client)
 		IPA_ETH_ERR("conn called before IPA eth ready\n");
 		return -EFAULT;
 	}
+#if IPA_ETH_API_VER >= 4
+	/* ETH QOS pipes are not available in MHI mode */
+	if (ipa3_ctx->ipa_config_is_mhi) {
+		list_for_each_entry(pipe, &client->pipe_list, link) {
+			if (pipe->traffic_type == IPA_ETH_PIPE_TRAFFIC_TYPE_QOS) {
+				IPA_ETH_ERR("QOS pipe not supported in MHI mode, client %d\n",
+					client->client_type);
+				return -EOPNOTSUPP;
+			}
+		}
+	}
+#endif
+
 	ipa_eth_ctx->client_priv = client->priv;
 	client_type = client->client_type;
 	inst_id = client->inst_id;
@@ -1120,7 +1140,7 @@ static int ipa_eth_client_conn_pipes_internal(struct ipa_eth_client *client)
 		rc = ipa_eth_client_connect_pipe(pipe, inst_id, rx_pipe_idx, tx_pipe_idx);
 		if (rc) {
 			IPA_ETH_ERR("pipe connect fails\n");
-			ipa_assert();
+			goto fail_connect_pipe;
 		}
 
 #if IPA_ETH_API_VER >= 3
@@ -1217,6 +1237,26 @@ static int ipa_eth_client_conn_pipes_internal(struct ipa_eth_client *client)
 
 	mutex_unlock(&ipa_eth_ctx->lock);
 	return 0;
+
+fail_connect_pipe:
+	/* disconnect the pipes connected before the failing one */
+	list_for_each_entry_continue_reverse(pipe, &client->pipe_list, link) {
+		if (pipe->dir == IPA_ETH_PIPE_DIR_TX)
+			tx_pipe_idx--;
+		if (pipe->dir == IPA_ETH_PIPE_DIR_RX)
+			rx_pipe_idx--;
+#if IPA_ETH_API_VER >= 3
+		if (pipe->traffic_type == IPA_ETH_PIPE_BEST_EFFORT_VLAN &&
+			pipe->dir == IPA_ETH_PIPE_DIR_TX)
+			continue;
+#endif
+		if (ipa_eth_client_disconnect_pipe(pipe, rx_pipe_idx, tx_pipe_idx))
+			IPA_ETH_ERR("pipe disconnect fails during cleanup\n");
+	}
+	if (ipa_eth_pm_deregister(client))
+		IPA_ETH_ERR("pm deregister fails during cleanup\n");
+	mutex_unlock(&ipa_eth_ctx->lock);
+	return -EFAULT;
 }
 
 static int ipa_eth_client_disconn_pipes_internal(struct ipa_eth_client *client)
@@ -1288,8 +1328,10 @@ static int ipa_eth_client_disconn_pipes_internal(struct ipa_eth_client *client)
 		}
 #endif
 		rc = ipa_eth_client_disconnect_pipe(pipe, rx_pipe_idx, tx_pipe_idx);
-		if (rc) {
-			IPA_ETH_ERR("pipe connect fails\n");
+		if (rc == -ENOTCONN) {
+			IPA_ETH_ERR("pipe not connected, skip disconnect\n");
+		} else if (rc) {
+			IPA_ETH_ERR("pipe disconnect fails\n");
 			ipa_assert();
 		}
 		if (pipe->dir == IPA_ETH_PIPE_DIR_TX)
@@ -2008,7 +2050,7 @@ static int ipa_eth_get_config_type_internal(
 			    client_type, inst_id);
 	}
 #if IPA_ETH_API_VER >= 4
-	else if (ipa3_ctx->eth_qos && inst_id == 0) {
+	else if (ipa3_ctx->eth_qos && inst_id == 0 && !(ipa3_ctx->ipa_config_is_mhi)) {
 		int i = 0;
 		snprintf(eth_config->config, sizeof(eth_config->config), "qos");
 
