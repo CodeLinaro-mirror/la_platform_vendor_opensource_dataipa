@@ -3703,6 +3703,66 @@ int ipa_be_remove_pdn(uint32_t pub_ip, int pdn_iface)
 }
 EXPORT_SYMBOL(ipa_be_remove_pdn);
 
+/* Drain one clear-on-read counter into the cumulative table before its rule is
+ * removed. The ECM snapshot is advanced only after the final record is built.
+ */
+static int ipa_be_fold_hw_into_cum(uint16_t stats_cnt)
+{
+	struct ipahal_stats_nat_ct hw = {};
+	struct ipa_be_cum_counter *c;
+	bool got_hw;
+
+	if (!stats_cnt)
+		return -ENOENT;
+
+	IPA_ACTIVE_CLIENTS_INC_SIMPLE();
+	got_hw = (ipa_get_nat_ct_stats(stats_cnt, &hw) == 0);
+	IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
+
+	mutex_lock(&ipa_be_cum_lock);
+	if (!ipa_be_cum || stats_cnt >= ipa_be_cum_n) {
+		mutex_unlock(&ipa_be_cum_lock);
+		return -ENOENT;
+	}
+	c = &ipa_be_cum[stats_cnt];
+	if (got_hw) {
+		c->total.num_pkts_inbound += hw.num_pkts_inbound;
+		c->total.num_pkts_cache_inbound += hw.num_pkts_cache_inbound;
+		c->total.num_bytes_inbound += hw.num_bytes_inbound;
+		c->total.num_pkts_outbound += hw.num_pkts_outbound;
+		c->total.num_pkts_cache_outbound += hw.num_pkts_cache_outbound;
+		c->total.num_bytes_outbound += hw.num_bytes_outbound;
+	}
+	c->active = true;
+	mutex_unlock(&ipa_be_cum_lock);
+	return 0;
+}
+
+static int ipa_be_take_ecm_delta(uint16_t stats_cnt,
+		struct ipahal_stats_nat_ct *out)
+{
+	struct ipa_be_cum_counter *c;
+
+	if (!stats_cnt || !out)
+		return -ENOENT;
+
+	mutex_lock(&ipa_be_cum_lock);
+	if (!ipa_be_cum || stats_cnt >= ipa_be_cum_n) {
+		mutex_unlock(&ipa_be_cum_lock);
+		return -ENOENT;
+	}
+	c = &ipa_be_cum[stats_cnt];
+	out->num_pkts_inbound = c->total.num_pkts_inbound - c->ecm_last.num_pkts_inbound;
+	out->num_pkts_cache_inbound = c->total.num_pkts_cache_inbound - c->ecm_last.num_pkts_cache_inbound;
+	out->num_bytes_inbound = c->total.num_bytes_inbound - c->ecm_last.num_bytes_inbound;
+	out->num_pkts_outbound = c->total.num_pkts_outbound - c->ecm_last.num_pkts_outbound;
+	out->num_pkts_cache_outbound = c->total.num_pkts_cache_outbound - c->ecm_last.num_pkts_cache_outbound;
+	out->num_bytes_outbound = c->total.num_bytes_outbound - c->ecm_last.num_bytes_outbound;
+	c->ecm_last = c->total;
+	mutex_unlock(&ipa_be_cum_lock);
+	return 0;
+}
+
 /* Delete the entry from Nat table on connection close */
 int ipa_be_delete_nat_entry(const nat_table_entry *rule)
 {
@@ -3767,7 +3827,6 @@ int ipa_be_delete_nat_entry(const nat_table_entry *rule)
 }
 EXPORT_SYMBOL(ipa_be_delete_nat_entry);
 
-
 /*
  * ipa_be_delete_ct_entry_v4() - Delete an IPv4 connection-tracking (LAN2LAN)
  * entry from the shared NAT table.
@@ -3784,9 +3843,85 @@ EXPORT_SYMBOL(ipa_be_delete_nat_entry);
  * LAN2LAN connection would have to re-allocate it; keeping it costs one PDN slot
  * and keeps every CT entry's pdn_index stable for the driver's lifetime.
  */
+static bool ipa_be_v4_capture_final_stats(const nat_table_entry *key,
+		nat_table_entry *snap)
+{
+	int i;
+	bool found = false;
+
+	if (!key || !snap || !nat_app || !nat_app->cache)
+		return false;
+
+	mutex_lock(&nat_app->cache_lock);
+	for (i = 0; i < nat_app->max_entries; i++) {
+		if (nat_app->cache[i].private_ip == key->private_ip &&
+		    nat_app->cache[i].target_ip == key->target_ip &&
+		    nat_app->cache[i].private_port == key->private_port &&
+		    nat_app->cache[i].target_port == key->target_port &&
+		    nat_app->cache[i].protocol == key->protocol) {
+			*snap = nat_app->cache[i];
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nat_app->cache_lock);
+
+	return found && !ipa_be_fold_hw_into_cum(snap->all_pkts_stats_cnt_index);
+}
+
+static void ipa_be_v4_push_final_stats(const nat_table_entry *snap)
+{
+	struct ipahal_stats_nat_ct stats = {};
+	struct ipa_ipv4_conn_sync cs = {};
+	struct ipa_ipv4_msg msg;
+	ipa_ipv4_msg_callback_t cb;
+
+	if (!snap || !g_ipa_ctx)
+		return;
+	if (ipa_be_take_ecm_delta(snap->all_pkts_stats_cnt_index, &stats))
+		memset(&stats, 0, sizeof(stats));
+
+	cs.protocol = snap->protocol;
+	cs.flow_ip = htonl(snap->private_ip);
+	cs.flow_ip_xlate = snap->conn_tracking ? htonl(snap->private_ip) : htonl(snap->public_ip);
+	cs.return_ip = htonl(snap->target_ip);
+	cs.return_ip_xlate = htonl(snap->target_ip);
+	cs.flow_ident = htons(snap->private_port);
+	cs.flow_ident_xlate = htons(snap->public_port);
+	cs.return_ident = htons(snap->target_port);
+	cs.return_ident_xlate = htons(snap->target_port);
+	cs.flow_tx_packet_count = stats.num_pkts_inbound;
+	cs.flow_tx_byte_count = stats.num_bytes_inbound;
+	cs.flow_tx_packet_count_cache = stats.num_pkts_cache_inbound;
+	cs.return_rx_packet_count = stats.num_pkts_inbound;
+	cs.return_rx_byte_count = stats.num_bytes_inbound;
+	cs.return_rx_packet_count_cache = stats.num_pkts_cache_inbound;
+	cs.flow_rx_packet_count = stats.num_pkts_outbound;
+	cs.flow_rx_byte_count = stats.num_bytes_outbound;
+	cs.flow_rx_packet_count_cache = stats.num_pkts_cache_outbound;
+	cs.return_tx_packet_count = stats.num_pkts_outbound;
+	cs.return_tx_byte_count = stats.num_bytes_outbound;
+	cs.return_tx_packet_count_cache = stats.num_pkts_cache_outbound;
+	cs.flow_rule_id = snap->flow_rule_id;
+	cs.reason = IPA_RULE_SYNC_REASON_DESTROY;
+
+	rcu_read_lock();
+	cb = rcu_dereference(g_ipa_ctx->ipv4_stats_sync_cb);
+	if (cb) {
+		memset(&msg, 0, sizeof(msg));
+		ipa_ipv4_msg_init(&msg, IPA_SPECIAL_INTERFACE_IPV4,
+				IPA_RX_CONN_STATS_SYNC_MSG, sizeof(msg), NULL, NULL);
+		msg.msg.conn_stats = cs;
+		cb(g_ipa_ctx->ipv4_stats_sync_data, &msg);
+	}
+	rcu_read_unlock();
+}
+
 void ipa_be_delete_ct_entry_v4(struct ipa_ipv4_rule_destroy_msg v4_msg)
 {
 	nat_table_entry rule;
+	nat_table_entry snap;
+	bool have_final;
 	int ep_cmp;
 	uint32_t tmp_ip;
 	uint16_t tmp_port;
@@ -3848,17 +3983,23 @@ void ipa_be_delete_ct_entry_v4(struct ipa_ipv4_rule_destroy_msg v4_msg)
 	 * table teardown: the CT PDN stays allocated and the table lives until
 	 * ipa_be_nat_mgmt_exit().
 	 */
+	have_final = ipa_be_v4_capture_final_stats(&rule, &snap);
+	if (have_final)
+		ipa_be_v4_push_final_stats(&snap);
 	if (ipa_be_delete_nat_entry(&rule))
 		IPA_BE_ERR("failed removing CT nat entry\n");
-	else
+	else {
 		IPA_BE_DBG("CT entry removed; %d CT entries remain in shared table\n",
 			   count_ct_nat_entries());
+	}
 }
 EXPORT_SYMBOL(ipa_be_delete_ct_entry_v4);
 
 void ipa_be_delete_entry(struct ipa_ipv4_rule_destroy_msg v4_msg, bool ct_enabled)
 {
 	nat_table_entry rule;
+	nat_table_entry snap;
+	bool have_final;
 	struct ipa_ipv4_rule_create_msg create_msg;
 	uint32_t pub_ip = 0;
 
@@ -3888,6 +4029,7 @@ void ipa_be_delete_entry(struct ipa_ipv4_rule_destroy_msg v4_msg, bool ct_enable
 	create_msg.tuple     = v4_msg.tuple;
 	create_msg.conn_rule = v4_msg.conn_rule;
 	ipa_be_build_nat_rule_attrs(create_msg, &rule);
+	have_final = ipa_be_v4_capture_final_stats(&rule, &snap);
 
 	/* pub_ip lets us drop the PDN once its last entry is gone (mirrors ipa_be_addpdn). */
 	if ((v4_msg.tuple.flow_ip == v4_msg.conn_rule.flow_ip_xlate) &&
@@ -3906,6 +4048,9 @@ void ipa_be_delete_entry(struct ipa_ipv4_rule_destroy_msg v4_msg, bool ct_enable
 		/* Uplink NAT: public IP is the translated flow address */
 		pub_ip = ntohl(v4_msg.conn_rule.flow_ip_xlate);
 	}
+
+	if (have_final)
+		ipa_be_v4_push_final_stats(&snap);
 
 	if (ipa_be_delete_nat_entry(&rule)) {
 		IPA_BE_ERR("failed removing nat entry\n");
@@ -4142,6 +4287,9 @@ void ipa_be_delete_v6_ct_entry(struct ipa_ipv6_rule_destroy_msg v6_msg, uint32_t
 EXPORT_SYMBOL(ipa_be_delete_v6_ct_entry);
 
 /* Function to handle IPv6 CT entry deletion during rule destroy */
+static void ipa_be_v6_push_final_stats(const struct ipv6_ct_entry *snap,
+		u8 protocol);
+
 void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool lan2lan)
 {
 	struct ipa_ipv6_5tuple *tuple;
@@ -4150,6 +4298,9 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 	int cache_idx;
 	uint32_t rule_handle;
 	enum ipa_hw_type ipa_ver = ipa_get_hw_type();
+	struct ipv6_ct_entry snap;
+	u8 snap_proto = 0;
+	bool have_final;
 
 	if (!msg || !NatBase) {
 		IPA_BE_ERR("Invalid parameters or NatBase not initialized\n");
@@ -4202,6 +4353,10 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 					       can_src_port, can_dst_port, tuple->protocol);
 		if (cache_idx >= 0) {
 			mutex_lock(&NatBase->cache_lock);
+			snap = NatBase->m_cache[cache_idx].ipv6_ct;
+			snap_proto = NatBase->m_cache[cache_idx].m_protocol;
+			have_final = ipa_ver >= IPA_HW_v7_0 &&
+				!ipa_be_fold_hw_into_cum(snap.all_pkts_stats_cnt_index);
 			rule_handle = NatBase->m_cache[cache_idx].ipv6_ct.rule_handle;
 			IPA_BE_DBG("Found IPv6 CT canonical entry at cache index %d with handle %u\n",
 				   cache_idx, rule_handle);
@@ -4220,6 +4375,10 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 			memset(&NatBase->m_cache[cache_idx], 0, sizeof(NatBase->m_cache[cache_idx]));
 			NatBase->m_cache[cache_idx].ipv6_ct.pdn_iface = -1;
 			mutex_unlock(&NatBase->cache_lock);
+
+			/* Do not invoke ECM while cache_lock is held. */
+			if (have_final)
+				ipa_be_v6_push_final_stats(&snap, snap_proto);
 			IPA_BE_DBG("Successfully deleted IPv6 CT canonical entry\n");
 
 			/* LAN2LAN traffic does not transit a WAN PDN, so no
@@ -4256,6 +4415,10 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 		int pdn_iface;
 
 		mutex_lock(&NatBase->cache_lock);
+		snap = NatBase->m_cache[cache_idx].ipv6_ct;
+		snap_proto = NatBase->m_cache[cache_idx].m_protocol;
+		have_final = ipa_ver >= IPA_HW_v7_0 &&
+			!ipa_be_fold_hw_into_cum(snap.all_pkts_stats_cnt_index);
 		rule_handle = NatBase->m_cache[cache_idx].ipv6_ct.rule_handle;
 		pdn_iface = NatBase->m_cache[cache_idx].ipv6_ct.pdn_iface;
 		IPA_BE_DBG("Found IPv6 CT fwd entry at cache index %d with handle %u pdn_iface=%d\n",
@@ -4270,6 +4433,10 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 		memset(&NatBase->m_cache[cache_idx], 0, sizeof(NatBase->m_cache[cache_idx]));
 		NatBase->m_cache[cache_idx].ipv6_ct.pdn_iface = -1;
 		mutex_unlock(&NatBase->cache_lock);
+
+		/* Do not invoke ECM while cache_lock is held. */
+		if (have_final)
+			ipa_be_v6_push_final_stats(&snap, snap_proto);
 
 		IPA_BE_DBG("Successfully deleted IPv6 CT fwd entry and cleared cache\n");
 
@@ -4729,7 +4896,7 @@ static void ipa_be_v6_fill_sync_xlate(struct ipa_ipv6_conn_sync *cs,
  * cache slot, the iface-offline flush holds nothing because it passes a copy.
  */
 static void ipa_be_v6_fill_sync_tuple(struct ipa_ipv6_conn_sync *cs,
-				      const struct ipv6_ct_entry *e)
+					const struct ipv6_ct_entry *e)
 {
 	ipa_be_v6_addr_put(cs->flow_ip, e->src_ipv6_msb, e->src_ipv6_lsb);
 	ipa_be_v6_addr_put(cs->return_ip, e->dest_ipv6_msb, e->dest_ipv6_lsb);
@@ -5174,6 +5341,48 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 	return IPA_TX_SUCCESS;
 }
 EXPORT_SYMBOL(ipa_sync_ipv6_stats_many_msg);
+
+static void ipa_be_v6_push_final_stats(const struct ipv6_ct_entry *snap,
+		u8 protocol)
+{
+	struct ipahal_stats_nat_ct stats = {};
+	struct ipa_ipv6_conn_sync cs = {};
+	struct ipa_ipv6_msg msg;
+	ipa_ipv6_msg_callback_t cb;
+
+	if (!snap || !g_ipa_ctx)
+		return;
+	if (ipa_be_take_ecm_delta(snap->all_pkts_stats_cnt_index, &stats))
+		memset(&stats, 0, sizeof(stats));
+
+	cs.protocol = protocol;
+	ipa_be_v6_fill_sync_tuple(&cs, snap);
+	cs.flow_tx_packet_count = stats.num_pkts_inbound;
+	cs.flow_tx_byte_count = stats.num_bytes_inbound;
+	cs.flow_tx_packet_count_cache = stats.num_pkts_cache_inbound;
+	cs.return_rx_packet_count = stats.num_pkts_inbound;
+	cs.return_rx_byte_count = stats.num_bytes_inbound;
+	cs.return_rx_packet_count_cache = stats.num_pkts_cache_inbound;
+	cs.flow_rx_packet_count = stats.num_pkts_outbound;
+	cs.flow_rx_byte_count = stats.num_bytes_outbound;
+	cs.flow_rx_packet_count_cache = stats.num_pkts_cache_outbound;
+	cs.return_tx_packet_count = stats.num_pkts_outbound;
+	cs.return_tx_byte_count = stats.num_bytes_outbound;
+	cs.return_tx_packet_count_cache = stats.num_pkts_cache_outbound;
+	cs.flow_rule_id = snap->flow_rule_id;
+	cs.reason = IPA_RULE_SYNC_REASON_DESTROY;
+
+	rcu_read_lock();
+	cb = rcu_dereference(g_ipa_ctx->ipv6_stats_sync_cb);
+	if (cb) {
+		memset(&msg, 0, sizeof(msg));
+		ipa_ipv6_msg_init(&msg, IPA_SPECIAL_INTERFACE_IPV6,
+				IPA_RX_CONN_STATS_SYNC_MSG, sizeof(msg), NULL, NULL);
+		msg.msg.conn_stats = cs;
+		cb(g_ipa_ctx->ipv6_stats_sync_data, &msg);
+	}
+	rcu_read_unlock();
+}
 
 /**
  * ipa_sync_ipv4_stats_many_msg() - Synchronize statistics for multiple IPv4 NAT connections
