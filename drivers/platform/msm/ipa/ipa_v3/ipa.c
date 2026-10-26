@@ -16309,6 +16309,11 @@ static void ipa_populate_ini_values(struct ipa3_plat_drv_res *ipa_drv_res)
 		if (ipa3_ctx->ipa_config_is_auto) {
 			ipa3_ctx->ipa_wan_skb_page = false;
 			IPADBG("auto platform: wan skb page disabled\n");
+			ipa_drv_res->ipa_disable_per_flow_stats = true;
+			ipa3_ctx->max_ipv4_accel_conn = IPA_MAX_ACCEL_CONNECTIONS_V4;
+			ipa3_ctx->max_ipv6_accel_conn = IPA_MAX_ACCEL_CONNECTIONS_V6;
+			IPADBG("AUTO platform: per-flow stats disabled %d, max_ipv4_accel_conn %d, max_ipv6_accel_conn %d\n",
+				ipa_drv_res->ipa_disable_per_flow_stats, ipa3_ctx->max_ipv4_accel_conn, ipa3_ctx->max_ipv6_accel_conn);
 		} else {
 			ipa3_ctx->ipa_wan_skb_page = ipa_drv_res->ipa_wan_skb_page;
 			IPADBG("wan use skb page: %d\n", ipa_drv_res->ipa_wan_skb_page);
