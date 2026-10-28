@@ -112,6 +112,7 @@ struct ipa_clientdb_mapping_instance {
 
 	uint8_t mac_addr_t[IPA_MAC_ADDR_SIZE];
 	uint32_t vlan_id;
+	uint32_t client_vlan;					/* VLAN of the client's header; display only, not a lookup key */
 	ip_addr_t address;
 
 	struct ipa_clientdb_lan2lan_info lan2lan_info;

@@ -2035,6 +2035,14 @@ static int ipa_eth_header_proc_ctx(
 }
 
 
+/* Client VLAN as shown in debugfs; untagged is 0. */
+static uint32_t ipa_be_client_vlan(const struct ipa_vlan_rule *vlan, bool is_ret)
+{
+	uint32_t tag = ipa_be_lan_vlan_tag(vlan, is_ret);
+
+	return tag == IPA_VLAN_ID_NOT_CONFIGURED ? 0 : tag & 0x0FFF;
+}
+
 /**
  * ipa_be_update_lan_info_from_rule - Updates the LAN information for a given rule
  *
@@ -2115,6 +2123,9 @@ int ipa_be_update_lan_info_from_rule(struct ipa_ipv4_rule_create_msg *rule_msg, 
 #endif
 				mi->iface_num = iface_num;
 			}
+
+			if (hdl)
+				mi->client_vlan = ipa_be_client_vlan(&rule_msg->vlan_primary_rule, is_ret);
 
 			if (lan2lan && hdl)
 			{
@@ -2228,6 +2239,9 @@ int ipa_be_update_lan_v6_info_from_rule(struct ipa_ipv6_rule_create_msg *rule_ms
 #endif
 				mi->iface_num = iface_num;
 			}
+
+			if (hdl)
+				mi->client_vlan = ipa_be_client_vlan(&rule_msg->vlan_primary_rule, is_ret);
 
 			if (lan2lan && hdl)
 			{

@@ -5004,7 +5004,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 		if (entry->address[1] | entry->address[2] | entry->address[3]) {
 			nbytes += scnprintf(dbg_buff + nbytes, IPA_MAX_MSG_LEN - nbytes,
 				"[%d] iface=%.*s(%u) IP=%pI6c"
-				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u\n"
+				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u client_vlan=%u\n"
 				"     lan2lan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n"
 				"     lan2wan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n",
 				idx++,
@@ -5014,6 +5014,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 				entry->mac_addr_t[2], entry->mac_addr_t[3],
 				entry->mac_addr_t[4], entry->mac_addr_t[5],
 				entry->vlan_id,
+				entry->client_vlan,
 				entry->lan2lan_info.rt_hdl,
 				entry->lan2lan_info.proc_ctx_hdl,
 				entry->lan2lan_info.hdr_hdl,
@@ -5029,7 +5030,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 		} else {
 			nbytes += scnprintf(dbg_buff + nbytes, IPA_MAX_MSG_LEN - nbytes,
 				"[%d] iface=%.*s(%u) IP=" IPA_IP_ADDR_DOT_FMT
-				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u\n"
+				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u client_vlan=%u\n"
 				"     lan2lan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n"
 				"     lan2wan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n",
 				idx++,
@@ -5040,6 +5041,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 				entry->mac_addr_t[2], entry->mac_addr_t[3],
 				entry->mac_addr_t[4], entry->mac_addr_t[5],
 				entry->vlan_id,
+				entry->client_vlan,
 				entry->lan2lan_info.rt_hdl,
 				entry->lan2lan_info.proc_ctx_hdl,
 				entry->lan2lan_info.hdr_hdl,
