@@ -5490,14 +5490,22 @@ _prep_and_send_skb(
 			 * For linear SKBs, allocate for headers + payload as before.
 			 */
 			head_skb = alloc_skb(
-				coal_page ? aggr_hdr_len
-					  : aggr_hdr_len + aggr_payload_size,
+				NET_SKB_PAD +
+				(coal_page ? aggr_hdr_len
+					   : aggr_hdr_len + aggr_payload_size),
 				GFP_ATOMIC);
 
 			if ( unlikely(!head_skb) ) {
 				IPAERR("skb alloc failure\n");
 				return -1;
 			}
+
+			/*
+			 * Reserve headroom so forwarding paths that push a
+			 * header (e.g. QMAP in ipa_eth_offload_tx_dp) do not
+			 * need to reallocate the head via skb_cow_head().
+			 */
+			skb_reserve(head_skb, NET_SKB_PAD);
 
 			ipa3_ctx->stats.coal.coal_reconstructed++;
 
@@ -7607,8 +7615,16 @@ int ipa3_alloc_common_event_ring(void)
 		return -ENOMEM;
 	}
 	gsi_evt_ring_props.ring_base_addr = evt_dma_addr;
-	gsi_evt_ring_props.int_modt = 0;
-	gsi_evt_ring_props.int_modc = 1; /* moderation comes from channel*/
+	/*
+	 * The common ring carries TX completions for APPS_LAN_PROD (LAN/ETH
+	 * SW TX). With tx_poll every packet requests EOT, so modc=1 raised
+	 * one IRQ (plus poll-mode switch and clock vote) per completion
+	 * burst. Coalesce up to IPA_GSI_EVT_RING_INT_MODC events, bounded
+	 * by the IPA_GSI_EVT_RING_INT_MODT timer so a partial batch is
+	 * still reported.
+	 */
+	gsi_evt_ring_props.int_modt = IPA_GSI_EVT_RING_INT_MODT;
+	gsi_evt_ring_props.int_modc = IPA_GSI_EVT_RING_INT_MODC;
 
 	if (ipa3_ctx->ipa_gpi_event_rp_ddr) {
 		gsi_evt_ring_props.rp_update_vaddr =
