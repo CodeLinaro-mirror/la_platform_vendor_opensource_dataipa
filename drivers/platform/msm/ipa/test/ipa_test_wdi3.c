@@ -765,6 +765,12 @@ static int ipa_wdi3_setup_pipes(void)
 
 	rx_uc_db = ioremap(test_wdi3_ctx->rx_uc_db_pa, DB_REGISTER_SIZE);
 	tx_uc_db = ioremap(test_wdi3_ctx->tx_uc_db_pa, DB_REGISTER_SIZE);
+	if (!tx_uc_db) {
+		IPA_UT_ERR("failed to ioremap tx_uc_db\n");
+		kfree(in_param);
+		kfree(out_param);
+		return -ENOMEM;
+	}
 
 	/* setup db registers */
 	*(u32 *)test_wdi3_ctx->rx_transfer_ring_db.base = rx_uc_db_local;
@@ -2933,6 +2939,12 @@ static int ipa_wdi3m_setup_pipes(void)
 
 	rx_uc_db = ioremap(test_wdi3m_ctx->rx_uc_db_pa, DB_REGISTER_SIZE);
 	tx_uc_db = ioremap(test_wdi3m_ctx->tx_uc_db_pa, DB_REGISTER_SIZE);
+	if (!tx_uc_db) {
+		IPA_UT_ERR("failed to ioremap tx_uc_db\n");
+		kfree(in_param);
+		kfree(out_param);
+		return -ENOMEM;
+	}
 
 	/* setup db registers */
 	*(u32 *)test_wdi3m_ctx->rx_transfer_ring_db.base = rx_uc_db_local;

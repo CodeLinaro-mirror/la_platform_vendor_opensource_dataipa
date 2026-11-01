@@ -2230,6 +2230,11 @@ int ipa3_eth_disable(
 
 	id = (pipe->dir == IPA_ETH_PIPE_DIR_TX) ? 1 : 0;
 	result = ipa3_eth_get_prot(pipe, &prot);
+	if (result) {
+		IPAERR("Could not determine protocol result=%d\n", result);
+		IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
+		return -EFAULT;
+	}
 
 	/* stop uC gsi dbg stats monitor */
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && ipa3_ctx->ipa_hw_type != IPA_HW_v5_2

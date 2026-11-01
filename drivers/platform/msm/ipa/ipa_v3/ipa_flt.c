@@ -2445,10 +2445,16 @@ sw_divert_done:
 
 void ipa3_delete_dflt_flt_rules(u32 ipa_ep_idx)
 {
-	struct ipa3_ep_context *ep = &ipa3_ctx->ep[ipa_ep_idx];
+	struct ipa3_ep_context *ep;
 	struct ipa3_flt_tbl *tbl;
 	struct ipa3_init_flt_rule_hdl *node, *tmp;
 
+	if (ipa_ep_idx >= IPA_MAX_FLT_TBLS) {
+		IPAERR("invalid filter table index=%u\n", ipa_ep_idx);
+		return;
+	}
+
+	ep = &ipa3_ctx->ep[ipa_ep_idx];
 	mutex_lock(&ipa3_ctx->lock);
 	if (ep->dflt_flt4_rule_hdl) {
 		tbl = &ipa3_ctx->flt_tbl[ipa_ep_idx][IPA_IP_v4];
