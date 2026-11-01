@@ -808,9 +808,9 @@ static int _smCtAddDdrTbl(
 	ipa_cti_trigger trigger,
 	arb_t*           arb_data_ptr )
 {
-	arb_t**   args = &arb_data_ptr;
+	arb_t**   args = (arb_t**)arb_data_ptr;
 
-	uint16_t  number_of_entries = *((uint16_t*)  args[0]);
+	uint16_t  number_of_entries = (uint16_t)  args[0];
 	uint32_t* tbl_hdl_ptr       = (uint32_t*) args[1];
 
 	int ret;
@@ -1857,10 +1857,10 @@ static int _smCtWalkTbl(
 	ipa_cti_trigger trigger,
 	arb_t*           arb_data_ptr )
 {
-arb_t** args = &arb_data_ptr;
+arb_t** args = (arb_t**)arb_data_ptr;
 
-	uint32_t          tbl_hdl = *((uint32_t*)          args[0]);
-	CtWhichTbl2Use      which   = *((CtWhichTbl2Use*)      args[1]);
+	uint32_t          tbl_hdl = (uint32_t)          args[0];
+	CtWhichTbl2Use      which   = (CtWhichTbl2Use)      args[1];
 	ipa_table_walk_cb walk_cb = (ipa_table_walk_cb) args[2];
 	arb_t*            wadp    = (arb_t*)            args[3];
 
@@ -1957,9 +1957,9 @@ static int _smCtStatTbl(
 	ipa_cti_trigger trigger,
 	arb_t*           arb_data_ptr )
 {
-	arb_t** args = &arb_data_ptr;
+	arb_t** args = (arb_t**)arb_data_ptr;
 
-	uint32_t            tbl_hdl       = *((uint32_t*) args[0]);
+	uint32_t            tbl_hdl       = (uint32_t) args[0];
 	ipa_cti_tbl_stats* ct_stats_ptr = (ipa_cti_tbl_stats*) args[1];
 
 	int ret;
