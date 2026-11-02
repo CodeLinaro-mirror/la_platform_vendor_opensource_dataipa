@@ -1837,14 +1837,32 @@ static int ipa_be_v4_build_install_uplink_rows(struct ipa_ul_group *base_g,
 				flt_rule_entry.rule.action = IPA_PASS_TO_SRC_NAT;
 
 				if (has_vlan) {
-					/* 802.1Q offset_meq_32 match, mirroring the HW
-					 * equation ipahal_flt_generate_equation builds for
-					 * IPA_FLT_VLAN_ID -- avoids the metadata register's
-					 * 8-bit truncation.
+					/* Match the client VLAN ID directly instead of
+					 * carrying it through the 8-bit metadata register.
+					 * Let ipahal generate the VLAN equation: on IPA
+					 * v7.0+ it emits no offset_meq_32 (the eq-form
+					 * serializer takes C_TAG_EQ from the rule's attrib),
+					 * on older targets it returns the 802.1Q
+					 * offset_meq_32 to merge into the rule.
 					 */
+					struct ipa_ipfltri_rule_eq vlan_eq;
 					int meq32_n = flt_rule_entry.rule.eq_attrib.num_offset_meq_32;
+					int k;
 
-					if (meq32_n + 1 > IPA_IPFLTR_NUM_MEQ_32_EQNS) {
+					/* C_TAG_EQ source on v7.0+, ignored by older serializers */
+					flt_rule_entry.rule.attrib.attrib_mask = IPA_FLT_VLAN_ID;
+					flt_rule_entry.rule.attrib.vlan_id = vlan_id;
+
+					memset(&vlan_eq, 0, sizeof(vlan_eq));
+					if (ipahal_flt_generate_equation(IPA_IP_v4, &flt_rule_entry.rule.attrib,
+						&vlan_eq)) {
+						IPA_BE_ERR("Failed generating VLAN equation for rule: %d index %d\n",
+							cnt, i);
+						retval = -EFAULT;
+						goto fail;
+					}
+
+					if (meq32_n + vlan_eq.num_offset_meq_32 > IPA_IPFLTR_NUM_MEQ_32_EQNS) {
 						IPA_BE_ERR("Can't add VLAN meq_32 eq to rule: %d index %d, falling back to mux_id metadata gate\n",
 							cnt, i);
 
@@ -1855,20 +1873,17 @@ static int ipa_be_v4_build_install_uplink_rows(struct ipa_ul_group *base_g,
 						flt_rule_entry.rule.eq_attrib.metadata_meq32.offset = 0;
 						flt_rule_entry.rule.eq_attrib.metadata_meq32.value = (value & 0xFF) << 16;
 						flt_rule_entry.rule.eq_attrib.metadata_meq32.mask = 0x00FF0000;
+						flt_rule_entry.rule.attrib.attrib_mask = 0;
 					} else {
-						flt_rule_entry.rule.eq_attrib.offset_meq_32[meq32_n].offset =
-							(ipa3_ctx->ipa_hw_type < IPA_HW_v7_0) ?
-								(u8)-6 : NON_IHL_EQ_OFFSET_FROM_L2(ETH_ALEN * 2);
-						flt_rule_entry.rule.eq_attrib.offset_meq_32[meq32_n].mask = 0xFFFF0FFF;
-						flt_rule_entry.rule.eq_attrib.offset_meq_32[meq32_n].value =
-							(0x8100 << 16) | (vlan_id & 0xFFF);
-
-						if (meq32_n == 0)
-							flt_rule_entry.rule.eq_attrib.rule_eq_bitmap |= (1 << 5);
-						else
-							flt_rule_entry.rule.eq_attrib.rule_eq_bitmap |= (1 << 6);
-
-						flt_rule_entry.rule.eq_attrib.num_offset_meq_32++;
+						for (k = 0; k < vlan_eq.num_offset_meq_32; k++, meq32_n++) {
+							flt_rule_entry.rule.eq_attrib.offset_meq_32[meq32_n] =
+								vlan_eq.offset_meq_32[k];
+							if (meq32_n == 0)
+								flt_rule_entry.rule.eq_attrib.rule_eq_bitmap |= (1 << 5);
+							else
+								flt_rule_entry.rule.eq_attrib.rule_eq_bitmap |= (1 << 6);
+						}
+						flt_rule_entry.rule.eq_attrib.num_offset_meq_32 = meq32_n;
 
 						flt_rule_entry.rule.eq_attrib.metadata_meq32_present = 0;
 						flt_rule_entry.rule.eq_attrib.rule_eq_bitmap &= ~(1 << 9);

@@ -1834,6 +1834,22 @@ static int ipa3_read_flt(struct seq_file *seq, void *v)
 				IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
 
 			if (eq) {
+				/*
+				 * For eq rules the bitmap printed above is
+				 * rule_eq_bitmap, not attrib_mask, and the
+				 * v7.0+ C_TAG_EQ (VLAN) match is carried in
+				 * rule.attrib - not in eq_attrib. Print it so
+				 * the VLAN match is not invisible here. Must
+				 * come before ipa3_attrib_dump_eq(), which
+				 * emits the trailing per-rule separator.
+				 */
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+					(entry->rule.attrib.attrib_mask &
+						IPA_FLT_VLAN_ID))
+					IPA_DUMP_DBG_FILE(seq,
+						"(C_TAG_EQ: vlan_id:%u attrib_mask:0x%08x) \n",
+						entry->rule.attrib.vlan_id,
+						entry->rule.attrib.attrib_mask);
 				res = ipa3_attrib_dump_eq(
 						&entry->rule.eq_attrib, seq);
 				if (res) {
@@ -1856,6 +1872,32 @@ bail:
 static int ipa3_flt_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, ipa3_read_flt, inode->i_private);
+}
+
+/*
+ * Dump the IPA v7.0+ native L2 equations. These have no representation in the
+ * UAPI struct ipa_ipfltri_rule_eq, so ipa3_attrib_dump_eq() cannot show them
+ * and rule_eq_bitmap (printed as "attrib_mask") masks off their en_rule bits.
+ */
+static void ipa3_dump_l2_eq(const struct ipahal_l2_eq_info *l2_eq,
+	struct seq_file *seq)
+{
+	if (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)
+		return;
+
+	IPA_DUMP_DBG_FILE(seq, "en_rule(full):%08x \n", l2_eq->en_rule);
+
+	if (l2_eq->s_tag_present)
+		IPA_DUMP_DBG_FILE(seq,
+			"(S_TAG_EQ: mask:0x%08x val:0x%08x tpid:0x%04x vlan_id:%u) \n",
+			l2_eq->s_tag_mask, l2_eq->s_tag_value,
+			l2_eq->s_tag_value >> 16, l2_eq->s_tag_value & 0xFFF);
+
+	if (l2_eq->c_tag_present)
+		IPA_DUMP_DBG_FILE(seq,
+			"(C_TAG_EQ: mask:0x%08x val:0x%08x tpid:0x%04x vlan_id:%u) \n",
+			l2_eq->c_tag_mask, l2_eq->c_tag_value,
+			l2_eq->c_tag_value >> 16, l2_eq->c_tag_value & 0xFFF);
 }
 
 /*
@@ -1938,6 +1980,7 @@ static int ipa3_read_flt_hw(struct seq_file *seq, void *v)
 			}
 
 			IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
+			ipa3_dump_l2_eq(&rules[rl].l2_eq, seq);
 			res = ipa3_attrib_dump_eq(&rules[rl].rule.eq_attrib, seq);
 			if (res) {
 				IPAERR_RL("failed read attrib eq\n");
@@ -1985,6 +2028,7 @@ static int ipa3_read_flt_hw(struct seq_file *seq, void *v)
 			}
 
 			IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
+			ipa3_dump_l2_eq(&rules[rl].l2_eq, seq);
 			res = ipa3_attrib_dump_eq(&rules[rl].rule.eq_attrib, seq);
 			if (res) {
 				IPAERR_RL("failed read attrib eq\n");
