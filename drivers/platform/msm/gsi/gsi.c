@@ -3673,7 +3673,7 @@ void gsi_dump_ch_info(unsigned long chan_hdl, unsigned long ee,
 	val = gsihal_read_reg_nk(GSI_EE_n_GSI_CH_k_CNTXT_0,
 			ee, chan_hdl);
 	if(chan_param) {
-		chan_param->prot = (enum gsi_chan_prot) (val & 0x07);
+		chan_param->prot = ctx->props.prot;
 		chan_param->ch_state = (enum gsi_chan_state) ((val >> 20) & 0xF);
 		chan_param->re_size = (enum gsi_chan_ring_elem_size) ((val >> 24) & 0xFF);
 	}

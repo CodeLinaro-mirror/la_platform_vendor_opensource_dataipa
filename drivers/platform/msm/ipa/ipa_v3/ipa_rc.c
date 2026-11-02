@@ -433,6 +433,10 @@ enum ipa_rc_state_err ipa_rc_detect_chan_stall(enum ipa_client_type client,
 {
 	uint32_t rp, wp;
 	uint32_t prev_rp, prev_wp;
+	uint32_t desc_size;
+	uint32_t ring_base, ring_len;
+	uint32_t next_rp, prev_next_rp;
+	bool is_no_buff, was_no_buff;
 	enum ipa_rc_state_err cur_status = IPA_HEALTH_OK;
 	int cons_num;
 
@@ -452,6 +456,8 @@ enum ipa_rc_state_err ipa_rc_detect_chan_stall(enum ipa_client_type client,
 		IPADBG("ring_base 0x%x :\n", chan_params->ring_base);
 		IPADBG("rp_ptr 0x%x :\n", chan_params->rp_ptr);
 		IPADBG("wp_ptr 0x%x :\n", chan_params->wp_ptr);
+		IPADBG("desc_size %u :\n", chan_params->re_size);
+		IPADBG("ring_len %u :\n", chan_params->ring_len);
 	}
 
 	cons_num = (client - 1)>>1;
@@ -472,8 +478,31 @@ enum ipa_rc_state_err ipa_rc_detect_chan_stall(enum ipa_client_type client,
 	wp = chan_info[cons_num][CUR].wp_ptr;
 	prev_rp = chan_info[cons_num][PREV].rp_ptr;
 	prev_wp = chan_info[cons_num][PREV].wp_ptr;
+	desc_size = chan_params->re_size;
+	ring_base = chan_params->ring_base;
+	ring_len = chan_params->ring_len;
 
-	if(rp == wp && prev_rp == prev_wp && rp == prev_rp) {
+	if (ipa3_ctx->ipa_hw_type == IPA_HW_v6_0 &&
+		chan_params->prot == GSI_CHAN_PROT_NTN) {
+		if (!ring_len) {
+			IPADBG("invalid ring_len %u\n", ring_len);
+			return cur_status;
+		}
+
+		ring_base &= 0xFFFF;
+		next_rp = ring_base +
+			((rp - ring_base + desc_size) % ring_len);
+		is_no_buff = (next_rp == wp);
+
+		prev_next_rp = ring_base +
+			((prev_rp - ring_base + desc_size) % ring_len);
+		was_no_buff = (prev_next_rp == prev_wp);
+	} else {
+		is_no_buff = (rp == wp);
+		was_no_buff = (prev_rp == prev_wp);
+	}
+
+	if (is_no_buff && was_no_buff && rp == prev_rp) {
 		if(IPA_CLIENT_IS_ETH_CONS(client))
 			cur_status |= IPA_CHANNEL_ETH_NO_BUFF;
 		else if(IPA_CLIENT_IS_WLAN_CONS(client))
