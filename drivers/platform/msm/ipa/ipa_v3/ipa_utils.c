@@ -10441,8 +10441,8 @@ static struct ipa3_mem_partition ipa_7_0_mem_part = {
 	.stats_tethering_size = 0x1188,
 	.stats_fnr_ofst = 0x20370,
 	.stats_fnr_size = 0x11a8,
-	.ap_stats_drop_ofst = 0x21518,
-	.ap_stats_drop_size = 0x230,
+	.ap_stats_drop_ofst = 0x21520,
+	.ap_stats_drop_size = 0x210,
 	.nat_tbl_ofst = 0x217a0,
 	.nat_tbl_size = 0x0,
 	.ct_tbl_ofst = 0x217a0,
@@ -14502,7 +14502,8 @@ int ipa3_init_mem_partition(enum ipa_hw_type type)
 	IPA_MEM_PART(ap_stats_drop_ofst),
 		IPA_MEM_PART(ap_stats_drop_size));
 
-	if (IPA_MEM_PART(ap_stats_drop_ofst) & 7) {
+	if (IPA_MEM_PART(ap_stats_drop_ofst) &
+		(ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 ? 15 : 7)) {
 		IPAERR("AP DROP STATS OFST 0x%x is unaligned\n",
 			IPA_MEM_PART(ap_stats_drop_ofst));
 		return -ENODEV;
@@ -14512,7 +14513,8 @@ int ipa3_init_mem_partition(enum ipa_hw_type type)
 		IPA_MEM_PART(q6_stats_drop_ofst),
 		IPA_MEM_PART(q6_stats_drop_size));
 
-	if (IPA_MEM_PART(q6_stats_drop_ofst) & 7) {
+	if (IPA_MEM_PART(q6_stats_drop_ofst) &
+		(ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 ? 15 : 7)) {
 		IPAERR("Q6 DROP STATS OFST 0x%x is unaligned\n",
 			IPA_MEM_PART(q6_stats_drop_ofst));
 		return -ENODEV;
