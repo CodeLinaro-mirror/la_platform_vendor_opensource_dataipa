@@ -8984,11 +8984,75 @@ static int ipa3_get_clks(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+/**
+ * ipa3_manages_turbo_l3_cgcs() - Check whether IPA controls Turbo_L3 CGCs
+ *
+ * Return: true when this is a non-VM IPA7+ instance.
+ */
+static bool ipa3_manages_turbo_l3_cgcs(void)
+{
+	return ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+		!ipa3_ctx->ipa_v2x_vm;
+}
+
+/**
+ * ipa3_needs_turbo_l3_exit() - Check whether a clock plan must close CGCs
+ * @clk_rate: Requested IPA clock rate
+ *
+ * Return: true when Turbo_L3 CGCs are open and the requested rate is lower.
+ */
+static bool ipa3_needs_turbo_l3_exit(u32 clk_rate)
+{
+	return clk_rate != ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3 &&
+		ipa3_ctx->turbo_l3_cgcs_open;
+}
+
+/**
+ * ipa3_close_turbo_l3_cgcs() - Close the tracked Turbo_L3 CGCs
+ */
+static void ipa3_close_turbo_l3_cgcs(void)
+{
+	int ret;
+
+	if (!ipa3_ctx->turbo_l3_cgcs_open)
+		return;
+
+	ret = ipahal_close_turbo_l3_cgcs();
+	if (!ret)
+		ipa3_ctx->turbo_l3_cgcs_open = false;
+	else
+		IPAERR("failed to close Turbo_L3 CGCs: %d\n", ret);
+}
+
+/**
+ * ipa3_open_turbo_l3_cgcs() - Open CGCs required while running at Turbo_L3
+ */
+static void ipa3_open_turbo_l3_cgcs(void)
+{
+	int ret;
+
+	/* IPA7+ requires MISC, TX_0, and CRYPTO open at Turbo_L3. */
+	if (!ipa3_manages_turbo_l3_cgcs())
+		return;
+
+	/* Retain cleanup state if the register update is only partial. */
+	ipa3_ctx->turbo_l3_cgcs_open = true;
+	ret = ipahal_open_turbo_l3_cgcs();
+	if (ret)
+		IPAERR("failed to open Turbo_L3 CGCs: %d\n", ret);
+}
+#endif
+
 /**
  * _ipa_enable_clks_v3_0() - Enable IPA clocks.
  */
 void _ipa_enable_clks_v3_0(void)
 {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	bool turbo_l3;
+#endif
+
 #ifdef CONFIG_GH_MSGQ
 	int ret;
 
@@ -9002,14 +9066,36 @@ void _ipa_enable_clks_v3_0(void)
 			complete(&ipa3_ctx->msgq_desc.req_complete);
 			IPAERR("clock vote failed %d\n", ret);
 		}
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		return;
+#else
 	} else
 #endif
+#endif
 	{
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		turbo_l3 = ipa3_manages_turbo_l3_cgcs() &&
+			ipa3_ctx->curr_ipa_clk_rate ==
+			ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3;
+#endif
+
 		IPADBG_LOW("curr_ipa_clk_rate=%d", ipa3_ctx->curr_ipa_clk_rate);
 		if (ipa3_clk) {
 			IPADBG_LOW("enabling gcc_ipa_clk\n");
 			clk_prepare(ipa3_clk);
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+			/* Start below Turbo_L3 so the CGCs can be opened first. */
+			if (turbo_l3)
+				clk_set_rate(ipa3_clk,
+					     ipa3_ctx->ctrl->ipa_clk_rate_turbo_l1);
+#endif
 			clk_enable(ipa3_clk);
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+			if (turbo_l3)
+				ipa3_open_turbo_l3_cgcs();
+#endif
 			clk_set_rate(ipa3_clk, ipa3_ctx->curr_ipa_clk_rate);
 		}
 
@@ -9046,6 +9132,112 @@ static unsigned int ipa3_get_bus_vote(void)
 	return idx;
 }
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+/**
+ * ipa3_set_icc_vote() - Apply the interconnect vote for a clock plan
+ * @idx: IPA interconnect clock-plan index
+ *
+ * Return: 0 on success or the first interconnect vote error.
+ */
+static int ipa3_set_icc_vote(int idx)
+{
+	int i;
+	int ret;
+	int result = 0;
+
+	for (i = 0; i < ipa3_ctx->icc_num_paths; i++) {
+		if (ipa3_ctx->ctrl->icc_path[i]) {
+			ret = icc_set_bw(ipa3_ctx->ctrl->icc_path[i],
+					 ipa3_ctx->icc_clk[idx][i][IPA_ICC_AB],
+					 ipa3_ctx->icc_clk[idx][i][IPA_ICC_IB]);
+			if (ret) {
+				WARN(1, "path %d bus scaling failed", i);
+				if (!result)
+					result = ret;
+			}
+		}
+		IPADBG_CLK("IPA ICC Voting for BW %d Path Completed\n", i);
+	}
+
+	return result;
+}
+
+/**
+ * ipa3_enter_turbo_l3() - Enable Turbo_L3 clocks, CGCs, and bandwidth vote
+ */
+static void ipa3_enter_turbo_l3(void)
+{
+	ipa3_open_turbo_l3_cgcs();
+
+	if (ipa3_clk)
+		clk_set_rate(ipa3_clk,
+			     ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3);
+	ipa3_set_icc_vote(IPA_ICC_TURBO_L3);
+}
+
+/**
+ * ipa3_exit_turbo_l3() - Leave Turbo_L3 and close its CGCs
+ * @clk_rate: Target IPA clock rate
+ * @idx: Target IPA interconnect clock-plan index
+ *
+ * CGCs remain open if changing the clock rate or bandwidth vote fails.
+ */
+static void ipa3_exit_turbo_l3(u32 clk_rate, int idx)
+{
+	int ret;
+	bool exit_failed = false;
+
+	if (ipa3_clk) {
+		ret = clk_set_rate(ipa3_clk, clk_rate);
+		if (ret) {
+			IPAERR("failed to exit Turbo_L3 clock rate: %d\n", ret);
+			exit_failed = true;
+		}
+	}
+
+	ret = ipa3_set_icc_vote(idx);
+	if (ret) {
+		IPAERR("failed to exit Turbo_L3 ICC vote: %d\n", ret);
+		exit_failed = true;
+	}
+
+	if (exit_failed)
+		return;
+
+	/* Keep the CGCs open if either exit operation fails. */
+	ipa3_close_turbo_l3_cgcs();
+}
+
+/**
+ * ipa3_set_active_clock_plan() - Apply an active IPA clock and bandwidth plan
+ * @clk_rate: Target IPA clock rate
+ * @idx: Target IPA interconnect clock-plan index
+ */
+static void ipa3_set_active_clock_plan(u32 clk_rate, int idx)
+{
+	if (ipa3_manages_turbo_l3_cgcs() &&
+	    clk_rate == ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3) {
+		ipa3_enter_turbo_l3();
+	} else if (ipa3_needs_turbo_l3_exit(clk_rate)) {
+		ipa3_exit_turbo_l3(clk_rate, idx);
+	} else {
+		if (ipa3_clk)
+			clk_set_rate(ipa3_clk, clk_rate);
+		ipa3_set_icc_vote(idx);
+	}
+}
+
+/**
+ * ipa3_exit_turbo_l3_before_gating() - Leave Turbo_L3 before IPA clocks gate
+ */
+static void ipa3_exit_turbo_l3_before_gating(void)
+{
+	if (ipa3_ctx->turbo_l3_cgcs_open)
+		ipa3_exit_turbo_l3(ipa3_ctx->ctrl->ipa_clk_rate_turbo_l1,
+				   IPA_ICC_TURBO_L1);
+}
+#endif
+
 /**
  * ipa3_enable_clks() - Turn on IPA clocks
  *
@@ -9055,7 +9247,13 @@ static unsigned int ipa3_get_bus_vote(void)
 void ipa3_enable_clks(void)
 {
 	int idx;
+#ifndef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
 	int i;
+#endif
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	int initial_idx;
+	bool turbo_l3;
+#endif
 
 	if (!IPA_IS_REGULAR_CLK_MODE(ipa3_ctx->ipa3_hw_mode)) {
 		IPAERR("not supported in this mode\n");
@@ -9065,8 +9263,17 @@ void ipa3_enable_clks(void)
 	IPADBG("enabling IPA clocks and bus voting\n");
 
 	idx = ipa3_get_bus_vote();
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	turbo_l3 = ipa3_manages_turbo_l3_cgcs() &&
+		idx == IPA_ICC_TURBO_L3;
+	/* Defer the Turbo_L3 ICC vote until the CGCs are open. */
+	initial_idx = turbo_l3 ? IPA_ICC_TURBO_L1 : idx;
+#endif
 
 	IPADBG_CLK("IPA ICC Voting for BW Started\n");
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	ipa3_set_icc_vote(initial_idx);
+#else
 	for (i = 0; i < ipa3_ctx->icc_num_paths; i++) {
 		if (ipa3_ctx->ctrl->icc_path[i] &&
 			icc_set_bw(
@@ -9076,11 +9283,24 @@ void ipa3_enable_clks(void)
 			WARN(1, "path %d bus scaling failed", i);
 			IPADBG_CLK("IPA ICC Voting for BW %d Path Completed\n", i);
 	}
+#endif
 	IPADBG_CLK("IPA ICC Voting for BW Finished\n");
 
 	IPADBG_CLK("Enabling IPA Clocks Started\n");
 	ipa3_ctx->ctrl->ipa3_enable_clks();
 	IPADBG_CLK("Enabling IPA Clocks Finished\n");
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	if (ipa3_needs_turbo_l3_exit(ipa3_ctx->curr_ipa_clk_rate))
+		ipa3_exit_turbo_l3(ipa3_ctx->curr_ipa_clk_rate, idx);
+
+	if (turbo_l3) {
+		if (!ipa3_clk)
+			ipa3_open_turbo_l3_cgcs();
+
+		ipa3_set_icc_vote(idx);
+	}
+#endif
 	atomic_set(&ipa3_ctx->ipa_clk_vote, 1);
 }
 
@@ -9152,6 +9372,10 @@ void ipa3_disable_clks(void)
 			ipa_assert();
 		}
 	}
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	ipa3_exit_turbo_l3_before_gating();
+#endif
 
 	IPADBG_CLK("Disabling IPA Clocks Started\n");
 	ipa3_ctx->ctrl->ipa3_disable_clks();
@@ -9505,7 +9729,14 @@ static void ipa_dec_clients_disable_clks_on_wq(struct work_struct *work)
 
 static void ipa_inc_clients_enable_clks_on_wq(struct work_struct *work)
 {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Serialize clock plan and Turbo_L3 CGC updates. */
+	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	ipa3_enable_clks();
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	IPAERR("unexpected clk access, clock on IPA to save reg");
 	ipa_assert();
 }
@@ -9598,7 +9829,9 @@ void ipa3_dec_release_wakelock(void)
 int ipa3_set_clock_plan_from_pm(int idx)
 {
 	u32 clk_rate;
+#ifndef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
 	int i;
+#endif
 
 	IPADBG_LOW("idx = %d\n", idx);
 
@@ -9612,7 +9845,13 @@ int ipa3_set_clock_plan_from_pm(int idx)
 		return 0;
 	}
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	if (idx <= IPA_ICC_NONE || idx >= IPA_ICC_LVL_MAX ||
+	    (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0 &&
+	     idx > IPA_ICC_TURBO)) {
+#else
 	if (idx <= 0 || idx >= 5) {
+#endif
 		IPAERR("bad voltage\n");
 		return -EINVAL;
 	}
@@ -9636,10 +9875,30 @@ int ipa3_set_clock_plan_from_pm(int idx)
 	}
 
 	if (clk_rate == ipa3_ctx->curr_ipa_clk_rate) {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		/* Serialize rate changes with clock enable and disable. */
+		mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+		if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0 &&
+		    ipa3_needs_turbo_l3_exit(clk_rate))
+			ipa3_exit_turbo_l3(clk_rate, idx);
+		mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 		IPADBG_LOW("Same voltage\n");
 		return 0;
 	}
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Serialize rate changes with clock enable and disable. */
+	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
+	ipa3_ctx->ipa3_active_clients.bus_vote_idx = idx;
+	IPADBG_LOW("setting clock rate to %u\n", ipa3_ctx->curr_ipa_clk_rate);
+	if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0)
+		ipa3_set_active_clock_plan(clk_rate, idx);
+	else
+		IPADBG_LOW("clocks are gated, not setting rate\n");
+	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#else
 	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
 	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
 	ipa3_ctx->ipa3_active_clients.bus_vote_idx = idx;
@@ -9662,6 +9921,7 @@ int ipa3_set_clock_plan_from_pm(int idx)
 		IPADBG_LOW("clocks are gated, not setting rate\n");
 	}
 	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	IPADBG_LOW("Done\n");
 
 	return 0;
@@ -9672,7 +9932,9 @@ int ipa3_set_required_perf_profile(enum ipa_voltage_level floor_voltage,
 {
 	enum ipa_voltage_level needed_voltage;
 	u32 clk_rate;
+#ifndef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
 	int i;
+#endif
 	int idx;
 
 	if (!IPA_IS_REGULAR_CLK_MODE(ipa3_ctx->ipa3_hw_mode)) {
@@ -9734,10 +9996,30 @@ int ipa3_set_required_perf_profile(enum ipa_voltage_level floor_voltage,
 	}
 
 	if (clk_rate == ipa3_ctx->curr_ipa_clk_rate) {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		/* Serialize rate changes with clock enable and disable. */
+		mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+		if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0 &&
+		    ipa3_needs_turbo_l3_exit(clk_rate))
+			ipa3_exit_turbo_l3(clk_rate, ipa3_get_bus_vote());
+		mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 		IPADBG_LOW("Same voltage\n");
 		return 0;
 	}
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Serialize rate changes with clock enable and disable. */
+	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
+	idx = ipa3_get_bus_vote();
+	IPADBG_LOW("setting clock rate to %u\n", ipa3_ctx->curr_ipa_clk_rate);
+	if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0)
+		ipa3_set_active_clock_plan(clk_rate, idx);
+	else
+		IPADBG_LOW("clocks are gated, not setting rate\n");
+	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#else
 	/* Hold the mutex to avoid race conditions with ipa3_enable_clocks() */
 	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
 	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
@@ -9758,6 +10040,7 @@ int ipa3_set_required_perf_profile(enum ipa_voltage_level floor_voltage,
 		IPADBG_LOW("clocks are gated, not setting rate\n");
 	}
 	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	IPADBG_LOW("Done\n");
 
 	return 0;
@@ -16915,6 +17198,13 @@ static void ipa3_deepsleep_suspend(void)
 	/*Freeing memory allocated for coalesing and dma task*/
 	ipa3_free_coal_close_frame();
 	ipa3_free_dma_task_for_gsi();
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Close CGCs while IPAHAL is still valid. */
+	ipa3_exit_turbo_l3_before_gating();
+	/* The final client release must not access destroyed IPAHAL. */
+	ipa3_ctx->turbo_l3_cgcs_open = false;
+#endif
 	/*Destroying ipa hal module*/
 	ipahal_destroy();
 	ipa3_ctx->ipa_initialization_complete = false;

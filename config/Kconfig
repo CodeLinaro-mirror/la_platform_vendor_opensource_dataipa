@@ -32,6 +32,12 @@ config IPA3_REGDUMP_IPA_6_0
         help
           Long description of export IPA3_REGDUMP_IPA_6_0
 
+config IPA_TURBO_L3_CGC_WA_QCTDD12833862
+        bool "IPA Turbo_L3 CGC workaround"
+        help
+          Enable the IPA 7 Turbo_L3 clock-gating control workaround for
+          QCTDD12833862.
+
 config IPA_KERNEL_TESTS_MODULE
         tristate "Short description of export IPA_KERNEL_TESTS_MODULE"
         help

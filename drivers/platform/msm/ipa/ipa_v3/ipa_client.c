@@ -185,6 +185,9 @@ int ipa3_reset_gsi_channel(u32 clnt_hdl)
 	int result = -EFAULT;
 	enum gsi_status gsi_res;
 	bool undo_aggr_value = false;
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	bool serialize_clkon_cfg;
+#endif
 	struct ipahal_reg_clkon_cfg fields;
 
 	IPADBG("entry\n");
@@ -195,6 +198,10 @@ int ipa3_reset_gsi_channel(u32 clnt_hdl)
 	}
 
 	ep = &ipa3_ctx->ep[clnt_hdl];
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	serialize_clkon_cfg = ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+		!ipa3_ctx->ipa_v2x_vm;
+#endif
 
 	if (!ep->keep_ipa_awake)
 		IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
@@ -208,12 +215,21 @@ int ipa3_reset_gsi_channel(u32 clnt_hdl)
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_0) {
 		if (ep->cfg.aggr.aggr == IPA_MBIM_16 &&
 			ep->cfg.aggr.aggr_en != IPA_BYPASS_AGGR) {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+			/* Serialize this RMW with Turbo_L3 CGC updates. */
+			if (serialize_clkon_cfg)
+				mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 			ipahal_read_reg_fields(IPA_CLKON_CFG, &fields);
 			if (fields.open_aggr_wrapper) {
 				undo_aggr_value = true;
 				fields.open_aggr_wrapper = false;
 				ipahal_write_reg_fields(IPA_CLKON_CFG, &fields);
 			}
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+			if (serialize_clkon_cfg)
+				mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 		}
 	}
 
@@ -232,8 +248,19 @@ int ipa3_reset_gsi_channel(u32 clnt_hdl)
 
 	/* undo the aggr value if flag was set above*/
 	if (undo_aggr_value) {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		if (serialize_clkon_cfg) {
+			mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+			/* Preserve CGC bits changed while the channel was reset. */
+			ipahal_read_reg_fields(IPA_CLKON_CFG, &fields);
+		}
+#endif
 		fields.open_aggr_wrapper = false;
 		ipahal_write_reg_fields(IPA_CLKON_CFG, &fields);
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		if (serialize_clkon_cfg)
+			mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	}
 
 	if (!ep->keep_ipa_awake)
@@ -245,8 +272,19 @@ int ipa3_reset_gsi_channel(u32 clnt_hdl)
 reset_chan_fail:
 	/* undo the aggr value if flag was set above*/
 	if (undo_aggr_value) {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		if (serialize_clkon_cfg) {
+			mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+			/* Preserve CGC bits changed while the channel was reset. */
+			ipahal_read_reg_fields(IPA_CLKON_CFG, &fields);
+		}
+#endif
 		fields.open_aggr_wrapper = false;
 		ipahal_write_reg_fields(IPA_CLKON_CFG, &fields);
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		if (serialize_clkon_cfg)
+			mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	}
 
 	if (!ep->keep_ipa_awake)
