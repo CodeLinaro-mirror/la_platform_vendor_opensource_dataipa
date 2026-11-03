@@ -2068,7 +2068,9 @@ static void ipa3_q6_clnt_svc_arrive(struct work_struct *work)
 	int rc;
 	struct ipa_master_driver_init_complt_ind_msg_v01 ind;
 
+	mutex_lock(&ipa3_qmi_lock);
 	if (unlikely(!ipa_q6_clnt)) {
+		mutex_unlock(&ipa3_qmi_lock);
 		IPAWANERR("Invalid q6 clnt.Ignore sending ind.\n");
 		return;
 	}
@@ -2077,6 +2079,7 @@ static void ipa3_q6_clnt_svc_arrive(struct work_struct *work)
 		(struct sockaddr *) &ipa3_qmi_ctx->server_sq,
 		sizeof(ipa3_qmi_ctx->server_sq),
 		0);
+	mutex_unlock(&ipa3_qmi_lock);
 
 	if (rc < 0) {
 		IPAWANERR("Couldnt connect Server\n");
