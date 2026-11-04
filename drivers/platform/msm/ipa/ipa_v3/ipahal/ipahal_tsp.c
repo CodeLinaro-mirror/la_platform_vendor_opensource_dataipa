@@ -30,6 +30,14 @@ void ipahal_tsp_fill_hw_egr_ep(const struct ipa_ioc_tsp_egress_prod_params *inpu
 	union ipahal_tsp_egress_prod *hal_egr_ep =
 		(union ipahal_tsp_egress_prod *)table + index;
 
+	/* A wider bucket field would need a runtime QCTDD13332321 check. */
+	BUILD_BUG_ON(BITS_PER_BYTE *
+		     sizeof_field(struct ipahal_tsp_egress_prod_even,
+				  max_bucket) > IPA_TSP_PROD_BUCKET_WA_MAX_BITS);
+	BUILD_BUG_ON(BITS_PER_BYTE *
+		     sizeof_field(struct ipahal_tsp_egress_prod_odd,
+				  max_bucket) > IPA_TSP_PROD_BUCKET_WA_MAX_BITS);
+
 	if ((index & 0x1)) {
 		/* even index */
 		hal_egr_ep->even.max_rate = input->max_rate;
