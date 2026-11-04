@@ -650,7 +650,7 @@ static int ipa3_check_qmi_response(int rc,
 	if (result != IPA_QMI_RESULT_SUCCESS_V01 &&
 	    ipa3_rmnet_ctx.ipa_rmnet_ssr) {
 		IPAWANERR(
-		"Got bad response %d from request id %d (error %d)\n",
+		"Bad response for qmi request id %d (result %d, error %d)\n",
 		req_id, result, error);
 		return result;
 	}
@@ -2066,6 +2066,13 @@ static int ipa3_q6_clnt_svc_event_notify_svc_new(struct qmi_handle *qmi,
 		  service->service, service->version, service->instance,
 		  service->node, service->port);
 
+	if (service->service != IPA_Q6_SERVICE_SVC_ID ||
+	    service->instance != IPA_Q6_SERVICE_INS_ID) {
+		IPAWANDBG("ignoring non-IPA QMI svc:%d ins:%d\n",
+			  service->service, service->instance);
+		return 0;
+	}
+
 	if (ipa3_qmi_ctx != NULL) {
 		ipa3_qmi_ctx->server_sq.sq_family = AF_QIPCRTR;
 		ipa3_qmi_ctx->server_sq.sq_node = service->node;
@@ -2090,6 +2097,13 @@ static void ipa3_q6_clnt_svc_event_notify_svc_exit(struct qmi_handle *qmi,
 {
 	IPAWANDBG("QMI svc:%d vers:%d ins:%d node:%d port:%d\n", svc->service,
 		  svc->version, svc->instance, svc->node, svc->port);
+
+	if (svc->service != IPA_Q6_SERVICE_SVC_ID ||
+	    svc->instance != IPA_Q6_SERVICE_INS_ID) {
+		IPAWANDBG("ignoring non-IPA QMI svc:%d ins:%d\n",
+			  svc->service, svc->instance);
+		return;
+	}
 
 	if (!workqueues_stopped)
 		queue_delayed_work(ipa_clnt_req_workqueue,
