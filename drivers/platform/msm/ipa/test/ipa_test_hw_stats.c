@@ -2463,8 +2463,9 @@ static int ipa_test_hw_stats_teth_v7_hw_cfg(void *priv)
 	TETH_MEM_PART_ASSERT(stats_tethering_ofst, 0x1f1b8);
 	TETH_MEM_PART_ASSERT(stats_tethering_size, 0x1188);
 	TETH_MEM_PART_ASSERT(stats_fnr_ofst, 0x20370);
-	TETH_MEM_PART_ASSERT(ap_stats_drop_ofst, 0x21518);
-	TETH_MEM_PART_ASSERT(ap_stats_drop_size, 0x230);
+	TETH_MEM_PART_ASSERT(q6_stats_drop_ofst, 0x1efe0);
+	TETH_MEM_PART_ASSERT(ap_stats_drop_ofst, 0x21520);
+	TETH_MEM_PART_ASSERT(ap_stats_drop_size, 0x210);
 	TETH_MEM_PART_ASSERT(nat_tbl_ofst, 0x217a0);
 	TETH_MEM_PART_ASSERT(ct_tbl_ofst, 0x217a0);
 	TETH_MEM_PART_ASSERT(apps_v4_flt_nhash_ofst, 0x217a8);
