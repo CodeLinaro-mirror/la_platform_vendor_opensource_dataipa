@@ -1625,8 +1625,9 @@ bool ipa_get_pm_client_stats_filled(struct pm_client_stats *pm_stats_ptr,
 	unsigned long flags;
 	int i;
 
-	client = ipa_pm_ctx->clients[pm_client_index];
+	/* Read clients[] under client_mutex; deregister frees under it */
 	mutex_lock(&ipa_pm_ctx->client_mutex);
+	client = ipa_pm_ctx->clients[pm_client_index];
 	if (client == NULL) {
 		mutex_unlock(&ipa_pm_ctx->client_mutex);
 		return false;
