@@ -1136,7 +1136,7 @@ int ipa3_eth_connect(
 
 	ep_idx = ipa_get_ep_mapping(client_type);
 	if ((ep_idx == IPA_EP_NOT_ALLOCATED) || (ep_idx >= IPA_MAX_NUM_PIPES)) {
-		IPAERR("undefined client_type or ep_idx[%d] out of range\n", ep_idx);
+		IPAERR("undefined client_type (%d) or ep_idx[%d] out of range\n", client_type, ep_idx);
 		return -EFAULT;
 	}
 
