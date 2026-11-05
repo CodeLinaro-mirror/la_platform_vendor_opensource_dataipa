@@ -1329,6 +1329,12 @@ static int ipa_flt_gen_hw_rule_ipav7_0(struct ipahal_flt_rule_gen_params *params
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_IPA7_ETH_NON_IP_FLT_ASSERT_QCTDD12964189
+	WARN_ONCE(ipahal_ctx->hw_type >= IPA_HW_v7_0 &&
+		  params->rule->rule_type == IPA_FLT_RULE_TYPE_ETH_NON_IP,
+		  "QCTDD12964189: Missing workaround for Ethernet non-IP filtering rule with zero payload length\n");
+#endif
+
 	start = buf;
 	hdr = (struct ipa7_0_flt_rule_hw_hdr *)buf;
 	hdr->rt_tbl_idx = params->rt_tbl_idx;
