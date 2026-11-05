@@ -63,6 +63,11 @@ config IPA_IPSEC_NEXTIV_WA
         help
           Long description of export IPA_IPSEC_NEXTIV_WA
 
+config IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539
+        bool "Short description of export IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539"
+        help
+          Long description of export IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539
+
 config ECM_IPA
         tristate "Short description of export CONFIG_ECM_IPA"
         help
@@ -92,7 +97,6 @@ config ECM_CONVERGENCE
         bool "Short description of export ECM_CONVERGENCE"
         help
           Long description of export ECM_CONVERGENCE
-
 config IPA_TETH_STATS_WA_QCTDD12730570
         bool "Short description of export IPA_TETH_STATS_WA_QCTDD12730570"
         help
