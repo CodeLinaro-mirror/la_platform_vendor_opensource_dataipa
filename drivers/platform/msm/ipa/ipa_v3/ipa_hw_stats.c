@@ -17,6 +17,11 @@
 #define IPA_INIT_TETH_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 5)
 #define IPA_INIT_QUOTA_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 3)
 #define IPA_INIT_NAT_CT_STATS_MAX_CMD_NUM 12
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+#define IPA_TETH_STATS_WA_REG_IDX 2
+#define IPA_TETH_STATS_WA_DUMMY_SRC_MASK 0xFFFFFFFF
+#define IPA_TETH_STATS_WA_MAX_DST_PAIRS 33
+#endif
 #define IPV6_MAX_COUNTERS_BMSK (0xffff0000)
 #define IPV6_MAX_COUNTERS_SHFT (0x10)
 #define IPV4_MAX_COUNTERS_BMSK (0xffff)
@@ -1539,6 +1544,9 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 	int i, j;
 	int reg_idx;
 	int num_cmd = 0;
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+	bool teth_stats_wa = ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0;
+#endif
 
 	if (!(ipa3_ctx->hw_stats && ipa3_ctx->hw_stats->enabled))
 		return 0;
@@ -1554,6 +1562,15 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+	if (teth_stats_wa &&
+		(!in->prod_mask[0] || in->prod_mask[1] || in->prod_mask[2])) {
+		IPAERR("invalid producer masks for QCTDD12730570 WA\n");
+		kfree(desc);
+		return -EINVAL;
+	}
+#endif
+
 	reg_idx = 0;
 	for (i = 0; i < IPA7_PIPES_NUM; i++) {
 		if (i > 0 && !(i % IPA_STATS_MAX_PIPE_BIT)) {
@@ -1561,21 +1578,55 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 		}
 		if (in->prod_mask[reg_idx] & ipahal_get_ep_bit(i)) {
 			bool has_cons = false;
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+			u32 destination_count = 0;
+
+			if (teth_stats_wa && (in->dst_ep_mask[i][0] ||
+				(in->dst_ep_mask[i][IPA_TETH_STATS_WA_REG_IDX] &
+				 GENMASK(31, IPA7_PIPES_NUM %
+					 IPA_STATS_MAX_PIPE_BIT)))) {
+				IPAERR("prod %d has invalid cons range for QCTDD12730570 WA\n",
+					i);
+				kfree(desc);
+				return -EINVAL;
+			}
+#endif
 
 			for (j = 0; j < IPA_EP_ARR_SIZE; j++) {
-				if (in->dst_ep_mask[i][j])
+				if (in->dst_ep_mask[i][j]) {
 					has_cons = true;
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+					if (teth_stats_wa)
+						destination_count +=
+							hweight32(in->dst_ep_mask[i][j]);
+#endif
+				}
 			}
 			if (!has_cons) {
 				IPAERR("prod %d doesn't have cons\n", i);
 				kfree(desc);
 				return -EINVAL;
 			}
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+			/*
+			 * The HW WA for QCTDD12730570 guarantees the validated CFG
+			 * read depth for up to 33 destination pairs. Reject larger
+			 * topologies to avoid incorrect counter addressing.
+			 */
+			if (teth_stats_wa &&
+				destination_count > IPA_TETH_STATS_WA_MAX_DST_PAIRS) {
+				IPAERR("prod %d has %u cons, max is %u\n", i,
+					destination_count,
+					IPA_TETH_STATS_WA_MAX_DST_PAIRS);
+				kfree(desc);
+				return -EINVAL;
+			}
+#endif
 		}
 	}
 
-	IPADBG("prod_mask=[0x%x][0x%x]\n",
-		in->prod_mask[0], in->prod_mask[1]);
+	IPADBG("logical producer masks: [0x%x][0x%x][0x%x]\n",
+		in->prod_mask[0], in->prod_mask[1], in->prod_mask[2]);
 
 	/* reset driver's cache */
 	memset(&ipa3_ctx->hw_stats->teth.init, 0,
@@ -1703,6 +1754,19 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 				IPA_STAT_TETHERING_MASK_EE_n_REG_k,
 				ipa3_ctx->ee, i);
 			teth_mask.value = in->prod_mask[i];
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+			/*
+			 * HW WA for QCTDD12730570: program dummy sources in the
+			 * hardware register only. Keep them out of the logical masks
+			 * and SRAM payload used for query and reset processing.
+			 */
+			if (teth_stats_wa && i == IPA_TETH_STATS_WA_REG_IDX) {
+				teth_mask.value = IPA_TETH_STATS_WA_DUMMY_SRC_MASK;
+				IPADBG("programmed mask[%d]: 0x%x (HW WA for QCTDD12730570)\n",
+					i,
+					teth_mask.value);
+			}
+#endif
 			teth_mask_pyld[i] = ipahal_construct_imm_cmd(
 				IPA_IMM_CMD_REGISTER_WRITE,
 				&teth_mask, false);
