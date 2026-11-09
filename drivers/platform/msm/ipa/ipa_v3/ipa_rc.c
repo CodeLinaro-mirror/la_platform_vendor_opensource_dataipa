@@ -31,6 +31,7 @@ struct ipa_rc_wq_ctx *rc_ctx;
 EXPORT_SYMBOL(rc_ctx);
 static bool has_ul_dl_rule, modem_rule;
 
+static char msg_buff[IPA_MAX_MSG_LEN + 1];
 static struct chan_param_monitor chan_info[MAX_NUM_CONS_CLIENT][2];
 
 /* Drop detection state — per client, per direction */
@@ -934,12 +935,10 @@ static void ipa_rc_work_handler(struct work_struct *work)
 }
 
 static DEVICE_ATTR_RO(status);
-static DEVICE_ATTR_RW(testcase);
 static DEVICE_ATTR_WO(timer_val);
 
 static struct attribute *hm_attrs[] = {
 	&dev_attr_status.attr,
-	&dev_attr_testcase.attr,
 	&dev_attr_timer_val.attr,
 	NULL
 };
@@ -1060,4 +1059,21 @@ ssize_t status_show(struct device *dev, struct device_attribute *attr, char *ubu
 	}
 
 	return scnprintf(ubuf, PAGE_SIZE, "%u\n", res);
+}
+
+ssize_t timer_val_store(struct device *dev, struct device_attribute *attr,
+			const char *ubuf, size_t count)
+{
+	u32 val;
+	if (count >= sizeof(msg_buff))
+		return -EFAULT;
+
+	memcpy(msg_buff, ubuf, count);
+	msg_buff[count] = '\0';
+
+	if(kstrtou32(msg_buff, 0, &val))
+		return -EINVAL;
+
+	query_timer = val;
+	return count;
 }
