@@ -1430,19 +1430,60 @@ static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_nat_ct(
 	}
 	num_counters = init->max_counters;
 
-	if (num_counters > IPAHAL_NAT_CT_MAX_COUNTERS) {
-		IPAHAL_ERR("num_counters %d > %d\n", num_counters, IPAHAL_NAT_CT_MAX_COUNTERS);
+	if (!num_counters || num_counters > IPAHAL_NAT_CT_MAX_COUNTERS) {
+		IPAHAL_ERR("invalid num_counters %d (maximum %d)\n",
+			num_counters, IPAHAL_NAT_CT_MAX_COUNTERS);
 		return NULL;
 	}
 
 	pyld = IPAHAL_MEM_ALLOC(sizeof(*pyld) +
-		num_counters * sizeof(struct ipahal_stats_nat_ct_hw) +
-		num_counters,
+		num_counters * sizeof(struct ipahal_stats_nat_ct_hw),
 		is_atomic_ctx);
 	if (!pyld)
 		return NULL;
 
-	pyld->len = num_counters * sizeof(struct ipahal_stats_nat_ct_hw) + num_counters;
+	pyld->len = num_counters * sizeof(struct ipahal_stats_nat_ct_hw);
+	return pyld;
+}
+
+int ipahal_stats_nat_ct_cfg_set(struct ipahal_stats_nat_ct_cfg *cfg,
+	u16 counter_index, bool count_eth_header)
+{
+	u16 index;
+	u8 mask;
+
+	if (!cfg || !counter_index ||
+	    counter_index > IPAHAL_NAT_CT_MAX_COUNTERS)
+		return -EINVAL;
+
+	index = counter_index - 1;
+	mask = BIT(index % 8);
+	if (count_eth_header)
+		cfg->eth_header_bitmap[index / 8] |= mask;
+	else
+		cfg->eth_header_bitmap[index / 8] &= ~mask;
+	return 0;
+}
+
+struct ipahal_stats_init_pyld *ipahal_stats_generate_nat_ct_cfg_pyld(
+	const struct ipahal_stats_nat_ct_cfg *cfg, u16 max_counters,
+	bool is_atomic_ctx)
+{
+	struct ipahal_stats_init_pyld *pyld;
+	u16 len;
+
+	if (!cfg || !max_counters || max_counters > IPAHAL_NAT_CT_MAX_COUNTERS)
+		return NULL;
+
+	len = DIV_ROUND_UP(max_counters, 8);
+	pyld = IPAHAL_MEM_ALLOC(sizeof(*pyld) + len, is_atomic_ctx);
+	if (!pyld)
+		return NULL;
+	pyld->len = len;
+	memcpy(pyld->data, cfg->eth_header_bitmap, len);
+	/* Bits outside the supplied counter namespace are never enabled. */
+	if (max_counters % 8)
+		pyld->data[len - 1] &= BIT(max_counters % 8) - 1;
 	return pyld;
 }
 
