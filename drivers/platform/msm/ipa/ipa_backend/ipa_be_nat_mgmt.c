@@ -289,11 +289,15 @@ static DEFINE_MUTEX(ipa_be_nat_mgmt_lock);
 
 /*
  * Unified cumulative stats, keyed by HW counter index (all_pkts_stats_cnt_index,
- * 1-based; slot 0 unused). A single 100 ms poller is the only reader of the
- * clear-on-read HW counters: it adds each counter's delta into total. Both ECM
- * (ipa_sync_*, via get_ct_stats_cached) and stats_mgr (ipa_be_query_tuple_stats)
- * then read total non-destructively, so they no longer clear the HW from under
- * each other. ipa_be_cum_lock nests inside ipa_be_nat_mgmt_lock / cache_lock.
+ * 1-based; slot 0 unused). In per-flow mode, a 100 ms poller adds each
+ * counter's clear-on-read HW delta into total; a newly allocated index is
+ * read-and-cleared before a HW rule can reference it. Both paths serialize on
+ * ipa_be_cum_lock. Per-client mode reads only the indices captured in its
+ * snapshot because allocation may return an already-live shared index. ECM
+ * (ipa_sync_*, via
+ * get_ct_stats_cached) and stats_mgr (ipa_be_query_tuple_stats) read total
+ * non-destructively. ipa_be_cum_lock nests inside ipa_be_nat_mgmt_lock /
+ * cache_lock.
  */
 struct ipa_be_cum_counter {
 	struct ipahal_stats_nat_ct total;       /* monotonic cumulative */
@@ -309,6 +313,39 @@ static bool ipa_be_stats_poll_running;  /* poller queued; guarded by ipa_be_cum_
 static bool ipa_be_stats_poll_rearm;    /* counter assigned since the tick's snapshot */
 
 #define IPA_BE_STATS_POLL_MS 100u
+
+static bool ipa_be_stats_per_flow(void)
+{
+	return ipa3_ctx && ipa3_ctx->nat_stats_mode == IPA_NAT_STATS_MODE_PER_FLOW;
+}
+
+static bool ipa_be_stats_nonzero(const struct ipahal_stats_nat_ct *stats)
+{
+	return stats->num_pkts_inbound ||
+		stats->num_pkts_cache_inbound ||
+		stats->num_bytes_inbound ||
+		stats->num_pkts_outbound ||
+		stats->num_pkts_cache_outbound ||
+		stats->num_bytes_outbound;
+}
+
+/* Caller holds ipa_be_cum_lock and has validated counter_idx. */
+static void ipa_be_cum_add(u16 counter_idx,
+	const struct ipahal_stats_nat_ct *stats)
+{
+	ipa_be_cum[counter_idx].total.num_pkts_inbound +=
+		stats->num_pkts_inbound;
+	ipa_be_cum[counter_idx].total.num_pkts_cache_inbound +=
+		stats->num_pkts_cache_inbound;
+	ipa_be_cum[counter_idx].total.num_bytes_inbound +=
+		stats->num_bytes_inbound;
+	ipa_be_cum[counter_idx].total.num_pkts_outbound +=
+		stats->num_pkts_outbound;
+	ipa_be_cum[counter_idx].total.num_pkts_cache_outbound +=
+		stats->num_pkts_cache_outbound;
+	ipa_be_cum[counter_idx].total.num_bytes_outbound +=
+		stats->num_bytes_outbound;
+}
 
 /* Collect distinct active counter indices from both caches into idx_out. @seen
  * (sized ipa_be_cum_n) dedupes any counter index that appears in more than one
@@ -356,7 +393,9 @@ static void ipa_be_stats_poll_work_fn(struct work_struct *work)
 {
 	u16 *idx;
 	bool *seen;
+	struct ipahal_stats_nat_ct *hw_stats;
 	u32 n, i, cap;
+	int ret;
 
 	mutex_lock(&ipa_be_nat_mgmt_lock);
 
@@ -395,22 +434,76 @@ static void ipa_be_stats_poll_work_fn(struct work_struct *work)
 	n = cap ? ipa_be_collect_active_counters(idx, seen) : 0;
 	kfree(seen);
 
-	/* HW read-and-clear outside cache_lock; once per counter this tick. */
-	for (i = 0; i < n; i++) {
-		struct ipahal_stats_nat_ct hw = {};
+	/* Per-flow mode can read the complete contiguous counter region in one
+	 * DMA because every returned counter is accumulated. Per-client mode only
+	 * accumulates its snapshot, so it must not clear a counter assigned after
+	 * that snapshot.
+	 */
+	if (n) {
+		if (ipa_be_stats_per_flow()) {
+			hw_stats = kcalloc(ipa_be_cum_n - 1, sizeof(*hw_stats), GFP_KERNEL);
+			if (!hw_stats) {
+				kfree(idx);
+				goto rearm;
+			}
 
-		if (ipa_get_nat_ct_stats(idx[i], &hw))
-			continue;
+			/* Serialize the clear-on-read with allocation-time sanitization. */
+			mutex_lock(&ipa_be_cum_lock);
+			ret = ipa_get_nat_ct_stats_range(1,
+				(u16)(ipa_be_cum_n - 1), hw_stats,
+				(u16)(ipa_be_cum_n - 1));
+			if (ret) {
+				mutex_unlock(&ipa_be_cum_lock);
+				IPA_BE_ERR("Failed to read NAT/CT stats range: %d\n", ret);
+				kfree(hw_stats);
+				kfree(idx);
+				goto rearm;
+			}
 
-		mutex_lock(&ipa_be_cum_lock);
-		ipa_be_cum[idx[i]].active = true;
-		ipa_be_cum[idx[i]].total.num_pkts_inbound        += hw.num_pkts_inbound;
-		ipa_be_cum[idx[i]].total.num_pkts_cache_inbound  += hw.num_pkts_cache_inbound;
-		ipa_be_cum[idx[i]].total.num_bytes_inbound       += hw.num_bytes_inbound;
-		ipa_be_cum[idx[i]].total.num_pkts_outbound       += hw.num_pkts_outbound;
-		ipa_be_cum[idx[i]].total.num_pkts_cache_outbound += hw.num_pkts_cache_outbound;
-		ipa_be_cum[idx[i]].total.num_bytes_outbound      += hw.num_bytes_outbound;
-		mutex_unlock(&ipa_be_cum_lock);
+			for (i = 0; i < n; i++)
+				ipa_be_cum[idx[i]].active = true;
+
+			for (i = 1; i < ipa_be_cum_n; i++) {
+				struct ipahal_stats_nat_ct *hw = &hw_stats[i - 1];
+
+				if (!ipa_be_stats_nonzero(hw))
+					continue;
+
+				ipa_be_cum_add((u16)i, hw);
+			}
+			mutex_unlock(&ipa_be_cum_lock);
+
+			kfree(hw_stats);
+		} else {
+			/*
+			 * Per-client allocation does not identify whether the returned
+			 * index is new or already shared, so only clear counters in the
+			 * snapshot. A counter allocated after the snapshot remains for the
+			 * next poll.
+			 */
+			mutex_lock(&ipa_be_cum_lock);
+			for (i = 0; i < n; i++) {
+				u16 counter_idx = idx[i];
+				struct ipahal_stats_nat_ct hw = {};
+
+				ret = ipa_get_nat_ct_stats(counter_idx, &hw);
+				if (ret) {
+					mutex_unlock(&ipa_be_cum_lock);
+					IPA_BE_ERR("Failed to read NAT/CT counter %u: %d\n",
+						   counter_idx, ret);
+					kfree(idx);
+					goto rearm;
+				}
+
+				ipa_be_cum[counter_idx].active = true;
+
+				if (!ipa_be_stats_nonzero(&hw))
+					continue;
+
+				ipa_be_cum_add(counter_idx, &hw);
+			}
+			mutex_unlock(&ipa_be_cum_lock);
+		}
 	}
 
 	kfree(idx);
@@ -455,24 +548,123 @@ static void ipa_be_stats_poll_kick(void)
 	mutex_unlock(&ipa_be_cum_lock);
 }
 
-/* Drop a counter's cumulative record when its HW counter is freed/recycled. */
-static void ipa_be_cum_release(u16 counter_idx)
+/* Sanitize a reserved per-flow index before a HW rule can reference it. */
+static int ipa_be_cum_sanitize(u16 counter_idx)
+{
+	struct ipahal_stats_nat_ct drained = {};
+	int ret;
+
+	if (!counter_idx)
+		return 0;
+
+	mutex_lock(&ipa_be_cum_lock);
+	if (!ipa_be_cum || counter_idx >= ipa_be_cum_n) {
+		IPA_BE_ERR("Cannot sanitize invalid cumulative counter %u (cum_n=%u)\n",
+			counter_idx, ipa_be_cum_n);
+		mutex_unlock(&ipa_be_cum_lock);
+		return -ENOENT;
+	}
+
+	ret = ipa_get_nat_ct_stats(counter_idx, &drained);
+	if (ret) {
+		mutex_unlock(&ipa_be_cum_lock);
+		IPA_BE_ERR("Failed to sanitize NAT/CT counter %u: %d\n",
+			counter_idx, ret);
+		return ret;
+	}
+
+	memset(&ipa_be_cum[counter_idx], 0, sizeof(ipa_be_cum[counter_idx]));
+	mutex_unlock(&ipa_be_cum_lock);
+	return 0;
+}
+
+/* Preserve the pre-existing per-client assignment behavior. An allocator
+ * new-index indication is outside the scope of the cumulative fix.
+ */
+static void ipa_be_cum_reset_legacy(u16 counter_idx)
 {
 	if (!counter_idx)
 		return;
+
 	mutex_lock(&ipa_be_cum_lock);
 	if (ipa_be_cum && counter_idx < ipa_be_cum_n)
 		memset(&ipa_be_cum[counter_idx], 0, sizeof(ipa_be_cum[counter_idx]));
 	mutex_unlock(&ipa_be_cum_lock);
 }
 
-/* Called when a cache entry is assigned a counter: start from a clean total and
- * ensure the poller is running. May hold a cache_lock (cum_lock nests inside).
- */
+/* Called when a cache entry is assigned a counter. May hold a cache_lock. */
 static void ipa_be_cum_assign(u16 counter_idx)
 {
-	ipa_be_cum_release(counter_idx);
+	if (!ipa_be_stats_per_flow())
+		ipa_be_cum_reset_legacy(counter_idx);
 	ipa_be_stats_poll_kick();
+}
+
+/*
+ * Reserve and sanitize a per-flow IPv4 counter before rule installation.
+ * Per-client allocation can return an already-live shared index and therefore
+ * retains the legacy assignment-time reset instead.
+ */
+static int ipa_be_alloc_nat_counter_v4(
+	uint32_t nat_table_hdl,
+	uint32_t private_ip,
+	bool is_all_pkts,
+	uint16_t *counter_id)
+{
+	int free_ret;
+	int ret;
+
+	if (!counter_id)
+		return -EINVAL;
+
+	ret = ipa_nat_alloc_counter_v4(nat_table_hdl, private_ip,
+		is_all_pkts, counter_id);
+	if (ret || !*counter_id || !ipa_be_stats_per_flow())
+		return ret;
+
+	ret = ipa_be_cum_sanitize(*counter_id);
+	if (!ret)
+		return 0;
+
+	free_ret = ipa_nat_free_counter_v4(nat_table_hdl, private_ip,
+		is_all_pkts, *counter_id);
+	if (free_ret)
+		IPA_BE_ERR("Failed to roll back unsanitized IPv4 counter %u: %d\n",
+			*counter_id, free_ret);
+	*counter_id = 0;
+	return ret;
+}
+
+/* Reserve and sanitize a per-flow IPv6 counter before rule installation. */
+static int ipa_be_alloc_ct_counter_v6(
+	uint32_t ct_table_hdl,
+	uint64_t src_ipv6_lsb,
+	uint64_t src_ipv6_msb,
+	bool is_all_pkts,
+	uint16_t *counter_id)
+{
+	int free_ret;
+	int ret;
+
+	if (!counter_id)
+		return -EINVAL;
+
+	ret = ipa_ct_alloc_counter_v6(ct_table_hdl, src_ipv6_lsb,
+		src_ipv6_msb, is_all_pkts, counter_id);
+	if (ret || !*counter_id || !ipa_be_stats_per_flow())
+		return ret;
+
+	ret = ipa_be_cum_sanitize(*counter_id);
+	if (!ret)
+		return 0;
+
+	free_ret = ipa_ct_free_counter_v6(ct_table_hdl, src_ipv6_lsb,
+		src_ipv6_msb, is_all_pkts, *counter_id);
+	if (free_ret)
+		IPA_BE_ERR("Failed to roll back unsanitized IPv6 counter %u: %d\n",
+			*counter_id, free_ret);
+	*counter_id = 0;
+	return ret;
 }
 
 /**
@@ -545,6 +737,7 @@ static void ipa_be_free_ct_counters_v6(
 
 /* Defined with the rest of the IPv6 NAT teardown, below its helpers. */
 static void ipa_be_v6_flush_all_entries(void);
+static int ipa_be_v6_release_retained_uc_entries(void);
 
 /* A v6 flow's addresses and ports, in one orientation. */
 struct ipa_be_v6_tuple {
@@ -628,9 +821,10 @@ static int store_ipv6_ct_entry_locked(uint64_t src_ipv6_msb, uint64_t src_ipv6_l
 				uint16_t all_pkts_stats_cnt_index,
 				uint16_t non_frag_stats_cnt_index);
 
-void ipa_be_nat_mgmt_exit(void)
+int ipa_be_nat_mgmt_exit(void)
 {
 	struct ipa_be_cum_counter *cum;
+	int ret = 0;
 
 	IPA_BE_DBG("DEBUG: inside be_nat_mgmt_exit\n");
 
@@ -675,14 +869,31 @@ void ipa_be_nat_mgmt_exit(void)
 		ipa_be_v6_flush_all_entries();
 
 		if (NatBase->ct_table_hdl) {
-			int ret = ipa_ct_del_ipv6_tbl(NatBase->ct_table_hdl);
+			ret = ipa_ct_del_ipv6_tbl(NatBase->ct_table_hdl);
 
-			if (ret)
+			if (ret) {
 				IPA_BE_ERR("unable to delete IPv6 CT table Error: %d\n",
 					   ret);
-			else
+				IPA_BE_ERR("retaining IPv6 cache for cleanup retry\n");
+				goto out_unlock;
+			} else {
 				IPA_BE_DBG("DEBUG: deleted shared IPv6 CT table\n");
+			}
 			NatBase->ct_table_hdl = 0;
+		}
+
+		/*
+		 * A failed per-rule delete leaves its handles in the cache and
+		 * defers releasing its uC activation entry while a rule may still
+		 * reference it. Once the table is gone, retry those uC deletes. If
+		 * one still fails, keep the cache so its index remains reachable by
+		 * a later exit retry.
+		 */
+		ret = ipa_be_v6_release_retained_uc_entries();
+		if (ret) {
+			IPA_BE_ERR("retaining IPv6 cache after uC cleanup failure: %d\n",
+				   ret);
+			goto out_unlock;
 		}
 
 		if (NatBase->m_cache)
@@ -711,11 +922,11 @@ void ipa_be_nat_mgmt_exit(void)
 		 * destroyed here, and only here.
 		 */
 		if (nat_app->nat_table_hdl) {
-			int ret = ipa_nat_del_ipv4_tbl(nat_app->nat_table_hdl);
+			int nat_ret = ipa_nat_del_ipv4_tbl(nat_app->nat_table_hdl);
 
-			if (ret)
+			if (nat_ret)
 				IPA_BE_ERR("unable to delete shared NAT table Error: %d\n",
-					   ret);
+					   nat_ret);
 			else
 				IPA_BE_DBG("DEBUG: deleted shared IPv4 NAT table\n");
 			ipa_be_reset();
@@ -736,7 +947,9 @@ void ipa_be_nat_mgmt_exit(void)
 		IPA_BE_DBG("DEBUG: freed nat_app\n");
 	}
 
+out_unlock:
 	mutex_unlock(&ipa_be_nat_mgmt_lock);
+	return ret;
 }
 
 int ipa_be_nat_mgmt_init(struct ipa_ctx_instance_internal *ipa_ctx)
@@ -1528,7 +1741,7 @@ static int ipv6ct_add_entry_v2(struct ipa_ipv6_rule_create_msg *v6_msg,
         *non_frag_counter = 0;
 
     if (all_pkts_counter) {
-        ret = ipa_ct_alloc_counter_v6(
+        ret = ipa_be_alloc_ct_counter_v6(
             NatBase->ct_table_hdl,
             ipa_rule_v2.src_ipv6_lsb,
             ipa_rule_v2.src_ipv6_msb,
@@ -1541,7 +1754,7 @@ static int ipv6ct_add_entry_v2(struct ipa_ipv6_rule_create_msg *v6_msg,
     }
 
     if (non_frag_counter) {
-        ret = ipa_ct_alloc_counter_v6(
+        ret = ipa_be_alloc_ct_counter_v6(
             NatBase->ct_table_hdl,
             ipa_rule_v2.src_ipv6_lsb,
             ipa_rule_v2.src_ipv6_msb,
@@ -2030,10 +2243,8 @@ int ipa_be_v6_nat_uc_add(struct ipv6_ct_entry *e)
  *
  * Returns 0 once the slot is released (or there was none), and the delete's
  * error otherwise. On failure the entry keeps uc_act_valid and its index: the
- * slot is still programmed and this handle is the only way to reach it, so a
- * later teardown must be able to retry. Terminal-teardown callers that free the
- * whole cache slot afterwards can ignore the return; a rollback that has to
- * report completeness must not.
+ * slot is still programmed and this handle is the only way to reach it, so no
+ * caller may discard the cache entry until a later teardown can retry.
  */
 int ipa_be_v6_nat_uc_del(struct ipv6_ct_entry *e)
 {
@@ -2157,6 +2368,7 @@ static int ipa_be_v6_nat_add_chained_rules(struct ipv6_ct_entry *e,
 	uint8_t protocol = ipv6_ct_protocol(e);
 	ipa_ipv6ct_rule_v2 rule;
 	uint64_t cnt_msb, cnt_lsb;
+	bool counters_safe = true;
 	int ret;
 
 	*rollback_incomplete = false;
@@ -2171,9 +2383,9 @@ static int ipa_be_v6_nat_add_chained_rules(struct ipv6_ct_entry *e,
 	 * uncounted.
 	 */
 	ipa_be_v6_counter_key(e, &cnt_msb, &cnt_lsb);
-	if (ipa_ct_alloc_counter_v6(NatBase->ct_table_hdl,
-				    cnt_lsb, cnt_msb, true,
-				    &e->all_pkts_stats_cnt_index)) {
+	if (ipa_be_alloc_ct_counter_v6(NatBase->ct_table_hdl,
+				       cnt_lsb, cnt_msb, true,
+				       &e->all_pkts_stats_cnt_index)) {
 		IPA_BE_ERR("Failed to allocate all_pkts counter for v6 NAT flow\n");
 		e->all_pkts_stats_cnt_index = 0;
 	}
@@ -2210,13 +2422,19 @@ fail_inbound:
 		 * the slot out from under it.
 		 */
 		*rollback_incomplete = true;
+		counters_safe = false;
 	} else {
 		e->rule_handle = IPA_TABLE_INVALID_ENTRY;
 	}
 fail_outbound:
-	ipa_be_v6_free_counters(e);
-	e->all_pkts_stats_cnt_index = 0;
-	if (ipa_be_v6_nat_uc_del(e))
+	if (counters_safe) {
+		ipa_be_v6_free_counters(e);
+		e->all_pkts_stats_cnt_index = 0;
+	}
+	/* A rule whose rollback failed still names this uC entry. */
+	if (e->rule_handle == IPA_TABLE_INVALID_ENTRY &&
+	    e->nat.inbound_rule_handle == IPA_TABLE_INVALID_ENTRY &&
+	    ipa_be_v6_nat_uc_del(e))
 		*rollback_incomplete = true;
 	return ret;
 }
@@ -2233,36 +2451,53 @@ fail_outbound:
  * The table is tested for the same reason ipa_be_v6_ct_del_rule() tests it: no
  * caller can reach this without a live NatBase today, but a teardown helper that
  * silently dereferences it is one refactor away from doing so during shutdown.
- * The uC entry is released either way — it lives in a different table, which the
- * IPv6CT handle says nothing about.
+ * Release the uC entry only after both IPv6CT rules are gone. A failed rule
+ * delete leaves its handle intact for retry and the live rule still references
+ * that entry.
  */
-static void ipa_be_v6_nat_del_chained_rules(struct ipv6_ct_entry *e)
+static int ipa_be_v6_nat_del_chained_rules(struct ipv6_ct_entry *e)
 {
+	int ret = 0;
+	int del_ret;
+
 	if (!NatBase || !NatBase->ct_table_hdl) {
 		IPA_BE_ERR("No IPv6 CT table, leaving v6 NAT rules %u/%u programmed\n",
 			   e->rule_handle, e->nat.inbound_rule_handle);
-		e->rule_handle = IPA_TABLE_INVALID_ENTRY;
-		e->nat.inbound_rule_handle = IPA_TABLE_INVALID_ENTRY;
-		ipa_be_v6_nat_uc_del(e);
-		return;
+		return -ENODEV;
 	}
 
 	if (e->nat.inbound_rule_handle != IPA_TABLE_INVALID_ENTRY) {
-		if (ipa_ct_del_ipv6_rule(NatBase->ct_table_hdl,
-					 e->nat.inbound_rule_handle))
+		del_ret = ipa_ct_del_ipv6_rule(NatBase->ct_table_hdl,
+					 e->nat.inbound_rule_handle);
+		if (del_ret) {
 			IPA_BE_ERR("Failed to delete v6 NAT inbound rule %u\n",
 				   e->nat.inbound_rule_handle);
-		e->nat.inbound_rule_handle = IPA_TABLE_INVALID_ENTRY;
+			ret = del_ret;
+		} else {
+			e->nat.inbound_rule_handle = IPA_TABLE_INVALID_ENTRY;
+		}
 	}
 
 	if (e->rule_handle != IPA_TABLE_INVALID_ENTRY) {
-		if (ipa_ct_del_ipv6_rule(NatBase->ct_table_hdl, e->rule_handle))
+		del_ret = ipa_ct_del_ipv6_rule(NatBase->ct_table_hdl, e->rule_handle);
+		if (del_ret) {
 			IPA_BE_ERR("Failed to delete v6 NAT outbound rule %u\n",
 				   e->rule_handle);
-		e->rule_handle = IPA_TABLE_INVALID_ENTRY;
+			if (!ret)
+				ret = del_ret;
+		} else {
+			e->rule_handle = IPA_TABLE_INVALID_ENTRY;
+		}
 	}
 
-	ipa_be_v6_nat_uc_del(e);
+	if (e->rule_handle == IPA_TABLE_INVALID_ENTRY &&
+	    e->nat.inbound_rule_handle == IPA_TABLE_INVALID_ENTRY) {
+		del_ret = ipa_be_v6_nat_uc_del(e);
+		if (del_ret && !ret)
+			ret = del_ret;
+	}
+
+	return ret;
 }
 
 /*
@@ -2278,17 +2513,23 @@ static void ipa_be_v6_nat_del_chained_rules(struct ipv6_ct_entry *e)
  * log line. The CT arm goes to ipa_be_v6_ct_del_rule() rather than the exported
  * ipa_be_delete_v6_ct_entry(), whose NAT guard would take cache_lock again.
  */
-static void ipa_be_v6_ct_remove_rules(struct ipv6_ct_entry *e,
-				      struct ipa_ipv6_rule_destroy_msg *msg)
+static int ipa_be_v6_ct_remove_rules(struct ipv6_ct_entry *e,
+				     struct ipa_ipv6_rule_destroy_msg *msg)
 {
 	if (ipa_be_v6_flow_is_nat(e->flow_kind)) {
-		ipa_be_v6_nat_del_chained_rules(e);
+		return ipa_be_v6_nat_del_chained_rules(e);
 	} else if (e->rule_handle != IPA_TABLE_INVALID_ENTRY) {
-		if (ipa_be_v6_ct_del_rule(e->rule_handle, msg))
+		int ret = ipa_be_v6_ct_del_rule(e->rule_handle, msg);
+
+		if (ret) {
 			IPA_BE_ERR("Failed to delete v6 CT rule %u\n",
 				   e->rule_handle);
+			return ret;
+		}
 		e->rule_handle = IPA_TABLE_INVALID_ENTRY;
 	}
+
+	return 0;
 }
 
 /*
@@ -2316,13 +2557,52 @@ static void ipa_be_v6_flush_all_entries(void)
 		if (!slot->m_enabled || slot->m_type != IPA_IP_v6)
 			continue;
 
-		ipa_be_v6_ct_remove_rules(&slot->ipv6_ct, NULL);
+		if (ipa_be_v6_ct_remove_rules(&slot->ipv6_ct, NULL)) {
+			IPA_BE_ERR("Failed to remove v6 flow at cache index %d\n", cnt);
+			continue;
+		}
 		ipa_be_v6_free_counters(&slot->ipv6_ct);
 
 		memset(slot, 0, sizeof(*slot));
 		slot->ipv6_ct.pdn_iface = -1;
 	}
 	mutex_unlock(&NatBase->cache_lock);
+}
+
+/*
+ * Release uC activation entries that could not be reached during the initial
+ * flush because one of their IPv6 CT rule deletes failed. This is only safe
+ * after the whole IPv6 CT table has been deleted successfully, so no surviving
+ * rule can still name an activation index.
+ */
+static int ipa_be_v6_release_retained_uc_entries(void)
+{
+	int del_ret;
+	int ret = 0;
+	int cnt;
+
+	if (!NatBase || !NatBase->m_cache)
+		return 0;
+
+	mutex_lock(&NatBase->cache_lock);
+	for (cnt = 0; cnt < NatBase->m_maxEntries; cnt++) {
+		struct NatEntryBase *slot = &NatBase->m_cache[cnt];
+
+		if (!slot->m_enabled || slot->m_type != IPA_IP_v6 ||
+		    !ipa_be_v6_flow_is_nat(slot->ipv6_ct.flow_kind) ||
+		    !slot->ipv6_ct.nat.uc_act_valid)
+			continue;
+
+		del_ret = ipa_be_v6_nat_uc_del(&slot->ipv6_ct);
+		if (del_ret) {
+			IPA_BE_ERR("Failed to release retained v6 NAT uC entry at cache index %d\n",
+				   cnt);
+			if (!ret)
+				ret = del_ret;
+		}
+	}
+	mutex_unlock(&NatBase->cache_lock);
+	return ret;
 }
 
 /* --------------------------- IPv6 flow admission ---------------------------
@@ -2417,13 +2697,10 @@ static int ipa_be_uc_act_free(void)
  * the caller unwind a rule-create for a flow that only needed to fall back to
  * software. Asking first turns that into the same soft refusal a NAT flow gets.
  *
- * Caller holds cache_lock. For a NAT flow the slot is claimed before the lock is
- * released, which makes the IPv6CT budget binding: two adds racing for the last
- * pair of entries would otherwise both be admitted, and the loser would unwind
- * only after programming hardware. The CT arm installs its rule before it has a
- * slot to claim, so its check is advisory in that race — the caller re-tests this
- * same budget if the install then fails, so a lost race becomes a soft fallback
- * to software rather than a hard rule-create unwind.
+ * Caller holds cache_lock. Both NAT and CT flows claim their cache slot before
+ * installing hardware, which makes the IPv6CT budget binding: concurrent adds
+ * cannot both be admitted for the last available entries, and each installed
+ * rule has a cache owner for teardown retries.
  *
  * The uC ceiling is advisory for the same kind of reason: that total lives under
  * a different lock, so the add itself stays the authority — see
@@ -2727,26 +3004,36 @@ int ipa_be_add_v6_ct_entry(struct ipa_ipv6_rule_create_msg v6_msg, int pdn_iface
 
 		ipa_be_cum_assign(all_pkts_counter);
 	} else if (ipa_get_hw_type() >= IPA_HW_v7_0) {
-		bool admitted;
+		struct ipv6_ct_entry *e;
+		bool table_full;
 
 		/*
-		 * Same question the NAT arm asks, for a cost of one entry. This
-		 * arm installs its rule before it has a cache slot to claim, so
-		 * the answer cannot be held under the lock the way the NAT arm
-		 * holds it: NAT flows can still fill the table in the window
-		 * between this check and the install below. That residual race is
-		 * caught at install time — a post-failure re-test maps a
-		 * now-full table to the same soft refusal this gate gives — so
-		 * this check is the cheap common case, not the only guard.
+		 * Claim a cache slot before installing the rule. If the hardware
+		 * delete fails later, this slot owns the rule handle and counter
+		 * IDs until a destroy or flush can retry it. Holding cache_lock
+		 * until the complete entry is populated also prevents a concurrent
+		 * teardown from freeing a reservation whose add is still in flight.
 		 */
 		mutex_lock(&NatBase->cache_lock);
-		admitted = ipa_be_v6_admit_locked(flow_kind);
-		mutex_unlock(&NatBase->cache_lock);
-		if (!admitted) {
+		if (!ipa_be_v6_admit_locked(flow_kind)) {
+			mutex_unlock(&NatBase->cache_lock);
 			/* Out of table room, not a failed rule-create — see the
 			 * classification gate above.
 			 */
 			ret = 0;
+			goto cleanup;
+		}
+
+		cache_idx = store_ipv6_ct_entry_locked(can_src_msb, can_src_lsb,
+					can_dst_msb, can_dst_lsb,
+					can_src_port, can_dst_port,
+					tuple->protocol,
+					IPA_TABLE_INVALID_ENTRY,
+					tuple->flow_rule_id, 0, 0);
+		if (cache_idx < 0) {
+			mutex_unlock(&NatBase->cache_lock);
+			IPA_BE_ERR("Failed to reserve IPv6 CT cache entry\n");
+			ret = -EFAULT;
 			goto cleanup;
 		}
 
@@ -2759,27 +3046,14 @@ int ipa_be_add_v6_ct_entry(struct ipa_ipv6_rule_create_msg v6_msg, int pdn_iface
 					  &all_pkts_counter, NULL,
 					  swap_src_dest);
 		if (ret) {
-			bool table_full;
-
 			/*
-			 * The admission gate above is advisory for this arm: it
-			 * drops cache_lock before installing, so NAT flows (two
-			 * IPv6CT entries each) can fill the table in the window and
-			 * turn this into a real add failure. That is the case the
-			 * gate exists to make a soft refusal — the same one a NAT
-			 * flow or the classification gate gets — not a hard error
-			 * the caller unwinds its whole route/filter/MTU/QoS
-			 * rule-create for. Distinguish it from a genuine fault
-			 * (bad message, broken table) by re-testing the same
-			 * budget the gate tested, now, under the lock: a full table
-			 * means we lost the race and the flow simply falls back to
-			 * software; anything else is a real error.
-			 *
-			 * ipv6ct_add_entry_v2() already freed its counters and
-			 * created no cache slot or HW entry on failure, so there is
-			 * no partial state to release on either branch.
+			 * ipv6ct_add_entry_v2() freed its counters and created no
+			 * hardware entry. Release the reservation before re-testing
+			 * capacity, so a full table remains a soft fallback.
 			 */
-			mutex_lock(&NatBase->cache_lock);
+			memset(&NatBase->m_cache[cache_idx], 0,
+			       sizeof(NatBase->m_cache[cache_idx]));
+			NatBase->m_cache[cache_idx].ipv6_ct.pdn_iface = -1;
 			table_full = !ipa_be_v6_admit_locked(flow_kind);
 			mutex_unlock(&NatBase->cache_lock);
 
@@ -2790,25 +3064,18 @@ int ipa_be_add_v6_ct_entry(struct ipa_ipv6_rule_create_msg v6_msg, int pdn_iface
 				IPA_BE_ERR("Failed to add IPv6 CT entry\n");
 				ret = -EFAULT;
 			}
-			goto cleanup; /* entry not created; counters freed by ipv6ct_add_entry_v2 */
+			goto cleanup;
 		}
 
 		IPA_BE_DBG("IPv6 CT entry added with hdl %d\n", rule_hdl_v2);
-		cache_idx = store_ipv6_ct_entry(can_src_msb, can_src_lsb,
-						can_dst_msb, can_dst_lsb,
-						can_src_port, can_dst_port,
-						tuple->protocol, rule_hdl_v2,
-						tuple->flow_rule_id,
-						all_pkts_counter, non_frag_counter);
-		if (cache_idx < 0) {
-			IPA_BE_ERR("Failed to store IPv6 CT entry in cache\n");
-			ret = -EFAULT;
-			goto cleanup_fwd_rule;
-		}
+		e = &NatBase->m_cache[cache_idx].ipv6_ct;
+		e->rule_handle = rule_hdl_v2;
+		e->all_pkts_stats_cnt_index = all_pkts_counter;
+		e->non_frag_stats_cnt_index = non_frag_counter;
+		ipv6_ct_populate_topology(e, &v6_msg, pdn_iface, flow_kind);
+		e->swap_src_dest = swap_src_dest;
+		mutex_unlock(&NatBase->cache_lock);
 		ipa_be_cum_assign(all_pkts_counter);
-		ipv6_ct_populate_topology(&NatBase->m_cache[cache_idx].ipv6_ct,
-					  &v6_msg, pdn_iface, flow_kind);
-		NatBase->m_cache[cache_idx].ipv6_ct.swap_src_dest = swap_src_dest;
 	} else {
 		/* Legacy path (< IPA v7.0): single ALLOW_ALL entry, no counter allocation.
 		 * A NAT flow cannot reach here — ipa_be_v6_nat_offloadable() refuses
@@ -2850,12 +3117,6 @@ cleanup_single_rule:
 		IPA_BE_ERR("Failed to cleanup IPv6 CT rule hdl %u\n", rule_hdl);
 	goto cleanup;
 
-cleanup_fwd_rule:
-	ipa_be_free_ct_counters_v6(NatBase->ct_table_hdl,
-				   can_src_lsb, can_src_msb,
-				   all_pkts_counter, non_frag_counter);
-	if (ipv6ct_del_entry((struct ipa_ipv6_rule_destroy_msg *)&v6_msg, rule_hdl_v2))
-		IPA_BE_ERR("Failed to cleanup IPv6 CT rule hdl %u\n", rule_hdl_v2);
 cleanup:
 	kfree(ext_prop);
 	IPA_BE_DBG("Exit ipa_be_add_v6_ct_entry\n");
@@ -3171,7 +3432,7 @@ int ipa_be_add_ct_entry_v4(struct ipa_ipv4_rule_create_msg *v4_msg)
 
 		/* Allocate the all_pkts stats counter (keyed on private IP). */
 		all_pkts_ptr = &nat_rule_v2.all_pkts_stats_cnt_index;
-		ret = ipa_nat_alloc_counter_v4(nat_app->nat_table_hdl,
+		ret = ipa_be_alloc_nat_counter_v4(nat_app->nat_table_hdl,
 					       rule->private_ip, true, all_pkts_ptr);
 		if (ret) {
 			IPA_BE_ERR("Failed to allocate all_pkts counter: %d\n", ret);
@@ -3383,7 +3644,7 @@ int ipa_be_add_entry(struct ipa_ipv4_rule_create_msg v4_msg, bool isVlan,
 						uint16_t *non_frag_ptr = NULL; /* not currently used for IPv4 NAT */
 
 						if (all_pkts_ptr) {
-							ret = ipa_nat_alloc_counter_v4(
+							ret = ipa_be_alloc_nat_counter_v4(
 								nat_app->nat_table_hdl,
 								rule->private_ip,
 								true,
@@ -3395,7 +3656,7 @@ int ipa_be_add_entry(struct ipa_ipv4_rule_create_msg v4_msg, bool isVlan,
 						}
 
 						if (non_frag_ptr) {
-							ret = ipa_nat_alloc_counter_v4(
+							ret = ipa_be_alloc_nat_counter_v4(
 								nat_app->nat_table_hdl,
 								rule->private_ip,
 								false,
@@ -4288,7 +4549,7 @@ EXPORT_SYMBOL(ipa_be_delete_v6_ct_entry);
 
 /* Function to handle IPv6 CT entry deletion during rule destroy */
 static void ipa_be_v6_push_final_stats(const struct ipv6_ct_entry *snap,
-		u8 protocol);
+		u8 protocol, const struct ipahal_stats_nat_ct *stats);
 
 void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool lan2lan)
 {
@@ -4299,6 +4560,7 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 	uint32_t rule_handle;
 	enum ipa_hw_type ipa_ver = ipa_get_hw_type();
 	struct ipv6_ct_entry snap;
+	struct ipahal_stats_nat_ct final_stats = {};
 	u8 snap_proto = 0;
 	bool have_final;
 
@@ -4361,7 +4623,21 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 			IPA_BE_DBG("Found IPv6 CT canonical entry at cache index %d with handle %u\n",
 				   cache_idx, rule_handle);
 
-			ipa_be_v6_ct_remove_rules(&NatBase->m_cache[cache_idx].ipv6_ct, msg);
+			if (ipa_be_v6_ct_remove_rules(
+					&NatBase->m_cache[cache_idx].ipv6_ct, msg)) {
+				IPA_BE_ERR("Failed to delete IPv6 CT rule hdl %u, keeping cache entry\n",
+					rule_handle);
+				mutex_unlock(&NatBase->cache_lock);
+				return;
+			}
+
+			/*
+			 * Consume the final delta before the counter can be reused and
+			 * its cumulative record sanitized for another flow.
+			 */
+			if (have_final && ipa_be_take_ecm_delta(
+					snap.all_pkts_stats_cnt_index, &final_stats))
+				memset(&final_stats, 0, sizeof(final_stats));
 
 			/* Counters exist only for v7.0+ entries. This block is
 			 * already gated on v7.0+ at its entry (lan2lan &&
@@ -4378,7 +4654,8 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 
 			/* Do not invoke ECM while cache_lock is held. */
 			if (have_final)
-				ipa_be_v6_push_final_stats(&snap, snap_proto);
+				ipa_be_v6_push_final_stats(&snap, snap_proto,
+					&final_stats);
 			IPA_BE_DBG("Successfully deleted IPv6 CT canonical entry\n");
 
 			/* LAN2LAN traffic does not transit a WAN PDN, so no
@@ -4424,8 +4701,22 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 		IPA_BE_DBG("Found IPv6 CT fwd entry at cache index %d with handle %u pdn_iface=%d\n",
 			   cache_idx, rule_handle, pdn_iface);
 
-		/* Delete the IPv6 CT entry from hardware */
-		ipa_be_v6_ct_remove_rules(&NatBase->m_cache[cache_idx].ipv6_ct, msg);
+		/* Delete the IPv6 CT entry before making its counters reusable. */
+		if (ipa_be_v6_ct_remove_rules(
+				&NatBase->m_cache[cache_idx].ipv6_ct, msg)) {
+			IPA_BE_ERR("Failed to delete IPv6 CT rule hdl %u, keeping cache entry\n",
+				rule_handle);
+			mutex_unlock(&NatBase->cache_lock);
+			return;
+		}
+
+		/*
+		 * Consume the final delta before the counter can be reused and
+		 * its cumulative record sanitized for another flow.
+		 */
+		if (have_final && ipa_be_take_ecm_delta(
+				snap.all_pkts_stats_cnt_index, &final_stats))
+			memset(&final_stats, 0, sizeof(final_stats));
 
 		if (ipa_ver >= IPA_HW_v7_0)
 			ipa_be_v6_free_counters(&NatBase->m_cache[cache_idx].ipv6_ct);
@@ -4436,7 +4727,7 @@ void ipa_be_handle_v6_ct_deletion(struct ipa_ipv6_rule_destroy_msg *msg, bool la
 
 		/* Do not invoke ECM while cache_lock is held. */
 		if (have_final)
-			ipa_be_v6_push_final_stats(&snap, snap_proto);
+			ipa_be_v6_push_final_stats(&snap, snap_proto, &final_stats);
 
 		IPA_BE_DBG("Successfully deleted IPv6 CT fwd entry and cleared cache\n");
 
@@ -5343,32 +5634,29 @@ ipa_tx_status_t ipa_sync_ipv6_stats_many_msg(struct ipa_ctx_instance_internal *i
 EXPORT_SYMBOL(ipa_sync_ipv6_stats_many_msg);
 
 static void ipa_be_v6_push_final_stats(const struct ipv6_ct_entry *snap,
-		u8 protocol)
+		u8 protocol, const struct ipahal_stats_nat_ct *stats)
 {
-	struct ipahal_stats_nat_ct stats = {};
 	struct ipa_ipv6_conn_sync cs = {};
 	struct ipa_ipv6_msg msg;
 	ipa_ipv6_msg_callback_t cb;
 
-	if (!snap || !g_ipa_ctx)
+	if (!snap || !stats || !g_ipa_ctx)
 		return;
-	if (ipa_be_take_ecm_delta(snap->all_pkts_stats_cnt_index, &stats))
-		memset(&stats, 0, sizeof(stats));
 
 	cs.protocol = protocol;
 	ipa_be_v6_fill_sync_tuple(&cs, snap);
-	cs.flow_tx_packet_count = stats.num_pkts_inbound;
-	cs.flow_tx_byte_count = stats.num_bytes_inbound;
-	cs.flow_tx_packet_count_cache = stats.num_pkts_cache_inbound;
-	cs.return_rx_packet_count = stats.num_pkts_inbound;
-	cs.return_rx_byte_count = stats.num_bytes_inbound;
-	cs.return_rx_packet_count_cache = stats.num_pkts_cache_inbound;
-	cs.flow_rx_packet_count = stats.num_pkts_outbound;
-	cs.flow_rx_byte_count = stats.num_bytes_outbound;
-	cs.flow_rx_packet_count_cache = stats.num_pkts_cache_outbound;
-	cs.return_tx_packet_count = stats.num_pkts_outbound;
-	cs.return_tx_byte_count = stats.num_bytes_outbound;
-	cs.return_tx_packet_count_cache = stats.num_pkts_cache_outbound;
+	cs.flow_tx_packet_count = stats->num_pkts_inbound;
+	cs.flow_tx_byte_count = stats->num_bytes_inbound;
+	cs.flow_tx_packet_count_cache = stats->num_pkts_cache_inbound;
+	cs.return_rx_packet_count = stats->num_pkts_inbound;
+	cs.return_rx_byte_count = stats->num_bytes_inbound;
+	cs.return_rx_packet_count_cache = stats->num_pkts_cache_inbound;
+	cs.flow_rx_packet_count = stats->num_pkts_outbound;
+	cs.flow_rx_byte_count = stats->num_bytes_outbound;
+	cs.flow_rx_packet_count_cache = stats->num_pkts_cache_outbound;
+	cs.return_tx_packet_count = stats->num_pkts_outbound;
+	cs.return_tx_byte_count = stats->num_bytes_outbound;
+	cs.return_tx_packet_count_cache = stats->num_pkts_cache_outbound;
 	cs.flow_rule_id = snap->flow_rule_id;
 	cs.reason = IPA_RULE_SYNC_REASON_DESTROY;
 

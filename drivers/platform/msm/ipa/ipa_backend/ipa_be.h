@@ -160,7 +160,7 @@ int ipa_be_add_v6_ct_entry(struct ipa_ipv6_rule_create_msg v6_msg, int pdn_iface
 void ipa_be_delete_entry(struct ipa_ipv4_rule_destroy_msg v4_msg, bool ct_enabled);
 void ipa_be_delete_ct_entry_v4(struct ipa_ipv4_rule_destroy_msg v4_msg);
 int ipa_be_nat_mgmt_init(struct ipa_ctx_instance_internal *ipa_ctx);
-void ipa_be_nat_mgmt_exit(void);
+int ipa_be_nat_mgmt_exit(void);
 
 
 /* Shared with ipa_be_signal_iface_offline. Caller must not hold

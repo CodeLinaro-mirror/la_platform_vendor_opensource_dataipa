@@ -814,7 +814,7 @@ struct ipa_imm_cmd_hw_register_read {
  *  in H/W format.
  * Perform mem copy into or out of the SW area of IPA local mem
  * @sw_rsvd: Ignored by H/W. My be used by S/W
- * @size: Size in bytes of data to copy. Expected size is up to 2K bytes
+ * @size: Size in bytes of data to copy
  * @local_addr: Address in IPA local memory
  * @direction: Read or write?
  *	0: IPA write, Write to local address from system address
@@ -844,7 +844,7 @@ struct ipa_imm_cmd_hw_dma_shared_mem {
  *  in H/W format.
  * Perform mem copy into or out of the SW area of IPA local mem
  * @sw_rsvd: Ignored by H/W. My be used by S/W
- * @size: Size in bytes of data to copy. Expected size is up to 2K bytes
+ * @size: Size in bytes of data to copy
  * @clear_after_read: Clear local memory at the end of a read operation allows
  *  atomic read and clear if HPS is clear. Ignore for writes.
  * @local_addr: Address in IPA local memory
@@ -869,7 +869,7 @@ struct ipa_imm_cmd_hw_dma_shared_mem_v_4_0 {
  *  in H/W format.
  * Perform mem copy into or out of the SW area of IPA local mem
  * @sw_rsvd: Ignored by H/W. My be used by S/W
- * @size: Size in bytes of data to copy. Expected size is up to 2K bytes
+ * @size: Size in bytes of data to copy
  * @clear_after_read: Clear local memory at the end of a read operation allows
  *  atomic read and clear if HPS is clear. Ignore for writes.
  * @local_addr: Address in IPA local memory
