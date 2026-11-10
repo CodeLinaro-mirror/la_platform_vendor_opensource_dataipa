@@ -10504,14 +10504,18 @@ static int ipa3_alloc_gsi_channel(void)
 	return ret;
 }
 
+static void ipa3_napi_lan_set_ready(bool ready);
+
 static inline void ipa3_enable_napi_lan_rx(void)
 {
 	if (ipa3_ctx->lan_rx_napi_enable)
 		napi_enable(&ipa3_ctx->napi_lan_rx);
+	ipa3_napi_lan_set_ready(true);
 }
 
 static inline void ipa3_disable_napi_lan_rx(void)
 {
+	ipa3_napi_lan_set_ready(false);
 	if (ipa3_ctx->lan_rx_napi_enable)
 		napi_disable(&ipa3_ctx->napi_lan_rx);
 }
@@ -12618,6 +12622,280 @@ static int ipa3_lan_poll(struct napi_struct *napi, int budget)
 	return rcvd_pkts;
 }
 
+/*
+ * The LAN NAPI settings live in ipa3_ctx (defaults in ipa3_napi_ctx_init())
+ * and are set from the IPA INI file.
+ */
+static void ipa3_napi_pin_lan_threads(void);
+
+/* Defaults for the LAN NAPI settings; called right after ipa3_ctx alloc. */
+static void ipa3_napi_ctx_init(void)
+{
+	mutex_init(&ipa3_ctx->napi_mode_lock);
+	ipa3_ctx->napi_threaded_mode = 1;
+	ipa3_ctx->napi_defer_hard_irqs = 0;
+	ipa3_ctx->napi_gro_flush_timeout = 0;
+	ipa3_ctx->lan_napi_ready = false;
+}
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0))
+/*
+ * Threaded NAPI drains the LAN rings fast enough that most polls end with
+ * napi_complete + a GSI switch back to interrupt mode, roughly doubling the
+ * GSI IRQ rate. With defer_hard_irqs/gro_flush_timeout set, the NAPI core
+ * keeps the instance on a pinned hrtimer for up to defer_hard_irqs empty
+ * polls (napi_complete_done() returns false) before the driver re-arms the
+ * IRQ. Applied to the LAN dummy netdev in both threaded and softirq mode.
+ * Off by default; set via the ipa_napi_defer_hard_irqs and
+ * ipa_napi_gro_flush_timeout IPA INI keys.
+ */
+static struct net_device *ipa3_get_generic_ndev(void)
+{
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0))
+	return &ipa3_ctx->generic_ndev;
+#else
+	return ipa3_ctx->generic_ndev;
+#endif
+}
+
+static void ipa3_napi_update_defer(void)
+{
+	struct net_device *dev;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
+	struct ipa3_sys_context *sys;
+	int ep_idx;
+#endif
+
+	if (!ipa3_ctx ||
+		(!ipa3_ctx->lan_rx_napi_enable && !ipa3_ctx->tx_napi_enable))
+		return;
+
+	dev = ipa3_get_generic_ndev();
+	if (!dev)
+		return;
+
+	/* picked up by NAPIs added to @dev later (LAN tx) */
+	WRITE_ONCE(dev->napi_defer_hard_irqs,
+		ipa3_ctx->napi_defer_hard_irqs);
+	WRITE_ONCE(dev->gro_flush_timeout,
+		ipa3_ctx->napi_gro_flush_timeout);
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
+	/* per-NAPI copies are taken at netif_napi_add() time */
+	if (ipa3_ctx->lan_rx_napi_enable) {
+		WRITE_ONCE(ipa3_ctx->napi_lan_rx.defer_hard_irqs,
+			ipa3_ctx->napi_defer_hard_irqs);
+		WRITE_ONCE(ipa3_ctx->napi_lan_rx.gro_flush_timeout,
+			ipa3_ctx->napi_gro_flush_timeout);
+	}
+
+	ep_idx = ipa_get_ep_mapping(IPA_CLIENT_APPS_LAN_PROD);
+	if (ep_idx == IPA_EP_NOT_ALLOCATED || !ipa3_ctx->ep[ep_idx].valid)
+		return;
+	sys = ipa3_ctx->ep[ep_idx].sys;
+	if (sys && sys->napi_tx_enable) {
+		WRITE_ONCE(sys->napi_tx.defer_hard_irqs,
+			ipa3_ctx->napi_defer_hard_irqs);
+		WRITE_ONCE(sys->napi_tx.gro_flush_timeout,
+			ipa3_ctx->napi_gro_flush_timeout);
+	}
+#endif
+	IPADBG("LAN NAPI defer_hard_irqs=%u gro_flush_timeout=%lu ns\n",
+		ipa3_ctx->napi_defer_hard_irqs,
+		ipa3_ctx->napi_gro_flush_timeout);
+}
+
+/*
+ * Switch the LAN NAPIs between kthread and softirq to match
+ * ipa3_ctx->napi_threaded_mode. Before the LAN NAPIs are enabled the mode
+ * is only recorded. The NAPI core moves an instance that is being polled on
+ * its next napi_schedule(), so this is safe with traffic running.
+ * Re-enabling creates new napi/ipa_lan-* threads. Called with
+ * napi_mode_lock held.
+ */
+static int ipa3_napi_apply_threaded(void)
+{
+	struct net_device *dev;
+	int ret;
+
+	if (!ipa3_ctx ||
+		(!ipa3_ctx->lan_rx_napi_enable && !ipa3_ctx->tx_napi_enable))
+		return 0;
+
+	if (!ipa3_ctx->lan_napi_ready) {
+		IPADBG("LAN NAPI mode %d recorded, applied at NAPI enable\n",
+			ipa3_ctx->napi_threaded_mode);
+		return 0;
+	}
+
+	dev = ipa3_get_generic_ndev();
+	if (!dev)
+		return 0;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0))
+	ret = dev_set_threaded(dev, ipa3_ctx->napi_threaded_mode == 1 ?
+		NETDEV_NAPI_THREADED_ENABLED : NETDEV_NAPI_THREADED_DISABLED);
+#else
+	ret = dev_set_threaded(dev, ipa3_ctx->napi_threaded_mode == 1);
+#endif
+#else
+	/* Threaded NAPI is unavailable; softirq mode is already active. */
+	ret = ipa3_ctx->napi_threaded_mode == 0 ? 0 : -EOPNOTSUPP;
+#endif
+	if (ret) {
+		IPAERR("failed to set threaded NAPI=%d on %s rc=%d\n",
+			ipa3_ctx->napi_threaded_mode, dev->name, ret);
+		return ret;
+	}
+	ipa3_ctx->napi_threaded = (ipa3_ctx->napi_threaded_mode == 1);
+	IPADBG("LAN NAPI mode %s\n",
+		ipa3_ctx->napi_threaded ? "threaded" : "softirq");
+	/* threads are new after 0->1 */
+	ipa3_napi_pin_lan_threads();
+	return 0;
+}
+
+/*
+ * "ipa_napi_threaded" from the IPA INI file (0 softirq, 1 threaded). The
+ * INI file is parsed before the LAN NAPIs are enabled, so the mode is
+ * recorded here and applied at NAPI enable.
+ */
+static void __maybe_unused ipa3_napi_threaded_from_ini(int mode)
+{
+	int old;
+
+	mutex_lock(&ipa3_ctx->napi_mode_lock);
+	old = ipa3_ctx->napi_threaded_mode;
+	if (mode >= 0 && mode != old) {
+		ipa3_ctx->napi_threaded_mode = mode;
+		if (ipa3_napi_apply_threaded())
+			ipa3_ctx->napi_threaded_mode = old;
+	}
+	mutex_unlock(&ipa3_ctx->napi_mode_lock);
+}
+
+/*
+ * Called after the LAN NAPIs are enabled (ready) and before they are
+ * disabled. Applies a mode recorded while they were not enabled.
+ */
+static void ipa3_napi_lan_set_ready(bool ready)
+{
+	mutex_lock(&ipa3_ctx->napi_mode_lock);
+	ipa3_ctx->lan_napi_ready = ready;
+	if (ready &&
+		ipa3_ctx->napi_threaded != (ipa3_ctx->napi_threaded_mode == 1) &&
+		ipa3_napi_apply_threaded())
+		ipa3_ctx->napi_threaded_mode = ipa3_ctx->napi_threaded ? 1 : 0;
+	mutex_unlock(&ipa3_ctx->napi_mode_lock);
+}
+
+/*
+ * "ipa_napi_defer_hard_irqs" / "ipa_napi_gro_flush_timeout" from the IPA
+ * INI file, applied to the LAN NAPIs. A negative value means the key is
+ * absent and keeps the current setting.
+ */
+static void __maybe_unused ipa3_napi_defer_from_ini(int defer_hard_irqs,
+	long gro_flush_timeout)
+{
+	if (defer_hard_irqs < 0 && gro_flush_timeout < 0)
+		return;
+
+	if (defer_hard_irqs >= 0)
+		ipa3_ctx->napi_defer_hard_irqs = defer_hard_irqs;
+	if (gro_flush_timeout >= 0)
+		ipa3_ctx->napi_gro_flush_timeout = gro_flush_timeout;
+	ipa3_napi_update_defer();
+}
+#else
+static inline void ipa3_napi_update_defer(void) {}
+static void ipa3_napi_lan_set_ready(bool ready) {}
+static inline void __maybe_unused ipa3_napi_threaded_from_ini(int mode) {}
+static inline void __maybe_unused ipa3_napi_defer_from_ini(
+	int defer_hard_irqs, long gro_flush_timeout) {}
+#endif
+
+/*
+ * CPU affinity of the LAN NAPI kthreads in threaded mode.
+ * napi/ipa_lan-<id>: the RX thread has a hashed id, the LAN_PROD TX
+ * completion thread has id 0 (TX NAPIs are not hashed).
+ * The threads are allowed on CPU 2-3, the online ones of them, else on
+ * all CPUs. Applied when the threads are created (boot, LAN_PROD setup,
+ * threaded mode 0->1).
+ * Only the thread affinity is changed, not the GSI IRQ affinity.
+ */
+#define IPA_NAPI_LAN_DFLT_CPU_FIRST 2
+#define IPA_NAPI_LAN_DFLT_CPU_LAST 3
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+/* Online CPUs in the default range, or all possible CPUs if none is. */
+static void ipa3_napi_lan_dflt_mask(struct cpumask *mask)
+{
+	int cpu;
+
+	cpumask_clear(mask);
+	for (cpu = IPA_NAPI_LAN_DFLT_CPU_FIRST;
+	     cpu <= IPA_NAPI_LAN_DFLT_CPU_LAST && cpu < nr_cpu_ids; cpu++)
+		if (cpu_online(cpu))
+			cpumask_set_cpu(cpu, mask);
+	if (cpumask_empty(mask))
+		cpumask_copy(mask, cpu_possible_mask);
+}
+
+static void ipa3_napi_pin_thread(struct napi_struct *napi, const char *name)
+{
+	struct task_struct *thread = READ_ONCE(napi->thread);
+	cpumask_var_t mask;
+	int ret;
+
+	if (!thread)
+		return;
+	if (!zalloc_cpumask_var(&mask, GFP_KERNEL))
+		return;
+	ipa3_napi_lan_dflt_mask(mask);
+	ret = set_cpus_allowed_ptr(thread, mask);
+	if (ret)
+		IPAERR("LAN NAPI %s: pin %s pid %d to cpus %*pbl failed rc=%d\n",
+			name, thread->comm, task_pid_nr(thread),
+			cpumask_pr_args(mask), ret);
+	else
+		IPADBG("LAN NAPI %s: %s pid %d cpus %*pbl\n", name,
+			thread->comm, task_pid_nr(thread),
+			cpumask_pr_args(mask));
+	free_cpumask_var(mask);
+}
+#endif
+
+/* Pin the LAN_PROD TX completion NAPI thread; called after napi_enable(). */
+void ipa3_napi_pin_lan_tx(struct napi_struct *napi)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+	if (ipa3_ctx && ipa3_ctx->napi_threaded && napi)
+		ipa3_napi_pin_thread(napi, "tx");
+#endif
+}
+
+static void ipa3_napi_pin_lan_threads(void)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+	struct ipa3_sys_context *sys;
+	int ep_idx;
+
+	if (!ipa3_ctx || !ipa3_ctx->napi_threaded)
+		return;
+
+	if (ipa3_ctx->lan_rx_napi_enable)
+		ipa3_napi_pin_thread(&ipa3_ctx->napi_lan_rx, "rx");
+
+	ep_idx = ipa_get_ep_mapping(IPA_CLIENT_APPS_LAN_PROD);
+	if (ep_idx == IPA_EP_NOT_ALLOCATED || !ipa3_ctx->ep[ep_idx].valid)
+		return;
+	sys = ipa3_ctx->ep[ep_idx].sys;
+	if (sys && sys->napi_tx_enable)
+		ipa3_napi_pin_thread(&sys->napi_tx, "tx");
+#endif
+}
+
 static inline void ipa3_enable_napi_netdev(void)
 {
 	struct net_device *dummy_ndev = NULL;
@@ -12634,6 +12912,9 @@ static inline void ipa3_enable_napi_netdev(void)
 		}
 		dummy_ndev = ipa3_ctx->generic_ndev;
 #endif
+		/* Name shows up in the NAPI kthread: napi/ipa_lan-<id> */
+		if (dummy_ndev)
+			strscpy(dummy_ndev->name, "ipa_lan", IFNAMSIZ);
 
 		if(ipa3_ctx->lan_rx_napi_enable) {
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(6, 0, 14))
@@ -12649,6 +12930,8 @@ static inline void ipa3_enable_napi_netdev(void)
 				NAPI_WEIGHT);
 #endif
 		}
+		/* Threaded mode is applied after napi_enable() by set_ready */
+		ipa3_napi_update_defer();
 	}
 }
 
@@ -12914,6 +13197,8 @@ static int ipa3_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->lan_rx_napi_enable = resource_p->lan_rx_napi_enable;
 	ipa3_ctx->tx_napi_enable = resource_p->tx_napi_enable;
 	ipa3_ctx->tx_poll = resource_p->tx_poll;
+	/* softirq until ipa3_napi_lan_set_ready() applies the mode */
+	ipa3_ctx->napi_threaded = false;
 	ipa3_ctx->cesta_enable = resource_p->cesta_enable;
 	ipa3_ctx->ipa_gpi_event_rp_ddr = resource_p->ipa_gpi_event_rp_ddr;
 	ipa3_ctx->rmnet_ctl_enable = resource_p->rmnet_ctl_enable;
@@ -13767,6 +14052,8 @@ static int ipa3_v2x_vm_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->lan_rx_napi_enable = resource_p->lan_rx_napi_enable;
 	ipa3_ctx->tx_napi_enable = resource_p->tx_napi_enable;
 	ipa3_ctx->tx_poll = resource_p->tx_poll;
+	/* softirq until ipa3_napi_lan_set_ready() applies the mode */
+	ipa3_ctx->napi_threaded = false;
 	ipa3_ctx->cesta_enable = resource_p->cesta_enable;
 	ipa3_ctx->ipa_gpi_event_rp_ddr = resource_p->ipa_gpi_event_rp_ddr;
 	ipa3_ctx->rmnet_ctl_enable = resource_p->rmnet_ctl_enable;
@@ -16646,6 +16933,11 @@ static void ipa_populate_ini_values(struct ipa3_plat_drv_res *ipa_drv_res)
 	ipa3_ctx->disable_flow_control_mask = ipa_drv_res->disable_flow_control_mask;
 	IPADBG("disable_flow_control_mask: 0x%llx\n", ipa3_ctx->disable_flow_control_mask);
 
+	/* LAN NAPI mode and IRQ deferral; absent keys keep the current value */
+	ipa3_napi_threaded_from_ini(ipa_drv_res->napi_threaded_ini);
+	ipa3_napi_defer_from_ini(ipa_drv_res->napi_defer_hard_irqs_ini,
+		ipa_drv_res->napi_gro_flush_timeout_ini);
+
 	if (ipa_is_ready())
 		return;
 	ipa_fw_load_sm_handle_event(IPA_FW_LOAD_EVNT_FWFILE_READY);
@@ -17699,6 +17991,7 @@ static int __init ipa_module_init(void)
 		return -ENOMEM;
 	}
 	mutex_init(&ipa3_ctx->lock);
+	ipa3_napi_ctx_init();
 	INIT_LIST_HEAD(&ipa3_ctx->ipa_ready_cb_list);
 
 	if (running_emulation) {

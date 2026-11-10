@@ -40,6 +40,9 @@ enum ipa_ini_file_param {
 		IPA_NAT_STATS_MAX_COUNTERS_V4,
 		IPA_NAT_STATS_MAX_COUNTERS_V6,
 		IPA_DISABLE_FLOW_CONTROL_MASK,
+		IPA_NAPI_THREADED,
+		IPA_NAPI_DEFER_HARD_IRQS,
+		IPA_NAPI_GRO_FLUSH_TIMEOUT,
 		IPA_PARAM_MAX,
 	};
 
@@ -74,6 +77,9 @@ static char ipa_ini_param[IPA_PARAM_MAX][IPA_PARAM_STR_LENGTH] = {
 		"nat_stats_max_counters_v4",
 		"nat_stats_max_counters_v6",
 		"disable_flow_control_mask",
+		"ipa_napi_threaded",
+		"ipa_napi_defer_hard_irqs",
+		"ipa_napi_gro_flush_timeout",
 	};
 
 /* Parses the INI firmware file into @ipa_drv_res; missing/invalid fields fall back to defaults. */

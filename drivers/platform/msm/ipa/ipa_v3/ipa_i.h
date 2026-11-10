@@ -2915,6 +2915,12 @@ struct ipa_debug_ctx {
  * @app_vote: holds userspace application clock vote count
  * IPA context - holds all relevant info about IPA driver and its state
  * @lan_rx_napi_enable: flag if NAPI is enabled on the LAN dp
+ * @napi_threaded: run IPA NAPI polls in kthreads instead of softirq
+ * @napi_threaded_mode: requested LAN NAPI mode, 0 softirq, 1 threaded
+ * @napi_defer_hard_irqs: LAN NAPI empty polls before re-arming the GSI IRQ
+ * @napi_gro_flush_timeout: LAN NAPI deferred re-poll interval in ns
+ * @lan_napi_ready: LAN NAPIs are enabled, mode changes apply immediately
+ * @napi_mode_lock: serializes LAN NAPI mode changes
  * @generic_ndev: dummy netdev for LAN rx NAPI and tx NAPI
  * @napi_lan_rx: NAPI object for LAN rx
  * @ipa_wan_skb_page - page recycling enabled on wwan data path
@@ -3181,6 +3187,20 @@ struct ipa3_context {
 	bool lan_rx_napi_enable;
 	bool tx_napi_enable;
 	bool tx_poll;
+	bool napi_threaded;
+	/* LAN NAPI settings from the IPA INI file, see ipa3_napi_ctx_init() */
+	int napi_threaded_mode;
+	unsigned int napi_defer_hard_irqs;
+	unsigned long napi_gro_flush_timeout;
+	/*
+	 * Set once the LAN NAPIs are enabled. dev_set_threaded() stops the
+	 * kthread of every NAPI on the netdev and waits for it, which never
+	 * completes for a NAPI that is added but not yet enabled. Until then a
+	 * mode change is only recorded and is applied at NAPI enable.
+	 */
+	bool lan_napi_ready;
+	/* serializes LAN NAPI mode changes */
+	struct mutex napi_mode_lock;
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0))
 	struct net_device generic_ndev;
 #else
@@ -3429,6 +3449,13 @@ struct ipa3_plat_drv_res {
 	u32 max_ipv6_stats_accel_conn;
 	bool ipa_disable_per_flow_stats;
 	u64 disable_flow_control_mask;
+	/* INI ipa_napi_threaded: -1 not set, 0 softirq, 1 threaded */
+	int napi_threaded_ini;
+	/* INI ipa_napi_defer_hard_irqs and ipa_napi_gro_flush_timeout (ns),
+	 * -1 not set
+	 */
+	int napi_defer_hard_irqs_ini;
+	long napi_gro_flush_timeout_ini;
 };
 
 /* Accessor for the driver's parsed ipa3_plat_drv_res (e.g. for debugfs). */
@@ -3787,6 +3814,8 @@ struct ipa_tx_suspend_irq_data {
 
 extern struct ipa3_context *ipa3_ctx;
 extern bool ipa_net_initialized;
+
+void ipa3_napi_pin_lan_tx(struct napi_struct *napi);
 
 static inline u16 ipa3_get_max_flt_rt_rule_cnt_index(void)
 {
