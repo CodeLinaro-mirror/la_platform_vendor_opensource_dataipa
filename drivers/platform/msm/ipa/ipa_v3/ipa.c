@@ -143,6 +143,12 @@ struct tz_smmu_ipa_protect_region_s {
 	u32 size_bytes;
 } __packed;
 
+
+/* Shared /sys/kernel/ipa kobject, used by ipa_sysfs_init() and ipa_rc_init(). */
+static struct kobject *ipa_root_kobj = NULL;
+static int ipa_root_kobj_refs = 0;
+static DEFINE_MUTEX(ipa_root_kobj_lock);
+
 static void ipa3_start_tag_process(struct work_struct *work);
 static DECLARE_WORK(ipa3_tag_work, ipa3_start_tag_process);
 
@@ -201,6 +207,34 @@ static int ipa3_ioctl_fnr_counter_query(unsigned long arg);
 static int ipa3_ioctl_fnr_counter_set(unsigned long arg);
 
 ssize_t ipa3_update_config(const char *buff);
+
+/* Gets (creating on first call) a counted reference; pair with ipa_put_kobj(). */
+struct kobject *ipa_get_kobj(void)
+{
+	mutex_lock(&ipa_root_kobj_lock);
+	if (!ipa_root_kobj) {
+		ipa_root_kobj = kobject_create_and_add("ipa", kernel_kobj);
+		if (!ipa_root_kobj) {
+			mutex_unlock(&ipa_root_kobj_lock);
+			return NULL;
+		}
+	}
+	ipa_root_kobj_refs++;
+	mutex_unlock(&ipa_root_kobj_lock);
+	return ipa_root_kobj;
+}
+
+/* Releases a reference from ipa_get_kobj(); frees once the last one drops. */
+void ipa_put_kobj(void)
+{
+	mutex_lock(&ipa_root_kobj_lock);
+	if (--ipa_root_kobj_refs <= 0) {
+		kobject_put(ipa_root_kobj);
+		ipa_root_kobj = NULL;
+		ipa_root_kobj_refs = 0;
+	}
+	mutex_unlock(&ipa_root_kobj_lock);
+}
 
 static struct ipa3_plat_drv_res ipa3_res = {0, };
 

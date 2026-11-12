@@ -4543,34 +4543,35 @@ const struct attribute_group eth_attr_group = {
 
 static struct kobject *ipa_kobj = NULL;
 
-int ipa_sysfs_init()
+int ipa_sysfs_init(void)
 {
 	int ret = -1;
 
-	/* Create sysfs kobj /sys/kernel/ipa */
-	ipa_kobj = kobject_create_and_add("ipa", kernel_kobj);
+	/* Shared with ipa_rc_init(); avoids a duplicate "ipa" kobject (-EEXIST). */
+	ipa_kobj = ipa_get_kobj();
 	if (!ipa_kobj) {
-		printk(KERN_ERR "Failed to create kobject 'ipa'\n");
+		pr_err("Failed to create kobject 'ipa'\n");
 		return -ENOMEM;
 	}
 
-	/* Add attributes to /sys/kernel/ipa */
-
+	/* Create sysfs file in /sys/kernel/ipa */
 	ret = sysfs_create_group(ipa_kobj, &ipa_attr_group);
 	if (ret != 0) {
 		pr_err("Fail to create IPA syfs attribute\n");
-		kobject_put(ipa_kobj);
+		/* Release our reference; caller may not call ipa_sysfs_deinit() on this error. */
+		ipa_put_kobj();
+		ipa_kobj = NULL;
 		return ret;
 	}
 
-	/* Create sysfs file in /sys/kernel/ipa/eth */
-
-	ret = sysfs_create_group(ipa_kobj, &eth_attr_group);
-	if (ret != 0) {
-		pr_err("Fail to create ETH syfs attribute\n");
-		return ret;
-	}
-
+        /* Create sysfs file in /sys/kernel/ipa/eth */
+        ret = sysfs_create_group(ipa_kobj, &eth_attr_group);
+        if (ret) {
+                sysfs_remove_group(ipa_kobj, &ipa_attr_group);
+                ipa_put_kobj();
+                ipa_kobj = NULL;
+                return ret;
+        }
 	ipa_sysfs_init_stats();
 	ipa3_wigig_init_sysfs_i();
 	return ret;
@@ -4580,9 +4581,11 @@ void ipa_sysfs_deinit()
 {
 	ipa_sysfs_deinit_stats();
 	ipa3_wigig_fini_sysfs_i();
-	if(ipa_kobj) {
-		sysfs_remove_group(ipa_kobj, &eth_attr_group);
-		kobject_put(ipa_kobj);
+        if (ipa_kobj) {
+                sysfs_remove_group(ipa_kobj, &eth_attr_group);
+		sysfs_remove_group(ipa_kobj, &ipa_attr_group);
+		ipa_put_kobj();
+		ipa_kobj = NULL;
 	}
 }
 
