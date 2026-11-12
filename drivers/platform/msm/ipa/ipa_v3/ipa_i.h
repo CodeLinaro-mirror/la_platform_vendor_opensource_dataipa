@@ -4278,6 +4278,10 @@ int ipa3_wigig_init_sysfs_i(void);
 void ipa3_wigig_fini_sysfs_i(void);
 #endif
 
+/* Shared /sys/kernel/ipa kobject - see ipa.c */
+struct kobject *ipa_get_kobj(void);
+void ipa_put_kobj(void);
+
 void ipa3_dump_buff_internal(void *base, dma_addr_t phy_base, u32 size);
 
 void ipa3_qdss_register(void);

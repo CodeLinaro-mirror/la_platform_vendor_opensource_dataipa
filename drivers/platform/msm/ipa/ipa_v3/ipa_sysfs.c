@@ -4838,18 +4838,30 @@ static struct attribute *ipa_attrs[] = {
 };
 
 const struct attribute_group ipa_attr_group = {
-	.name		= "ipa",
 	.attrs		= ipa_attrs,
 };
+
+static struct kobject *ipa_kobj = NULL;
 
 int ipa_sysfs_init(void)
 {
 	int ret = -1;
 
+	/* Shared with ipa_rc_init(); avoids a duplicate "ipa" kobject (-EEXIST). */
+	ipa_kobj = ipa_get_kobj();
+	if (!ipa_kobj) {
+		pr_err("Failed to create kobject 'ipa'\n");
+		return -ENOMEM;
+	}
+
 	/* Create sysfs file in /sys/kernel/ipa */
-	ret = sysfs_create_group(kernel_kobj, &ipa_attr_group);
+	ret = sysfs_create_group(ipa_kobj, &ipa_attr_group);
 	if (ret != 0) {
 		pr_err("Fail to create IPA syfs attribute\n");
+		/* Release our reference; caller may not call ipa_sysfs_deinit() on this error. */
+		ipa_put_kobj();
+		ipa_kobj = NULL;
+		return ret;
 	}
 
 	ipa_sysfs_init_stats();
@@ -4859,9 +4871,13 @@ int ipa_sysfs_init(void)
 
 void ipa_sysfs_deinit(void)
 {
-	sysfs_remove_group(kernel_kobj, &ipa_attr_group);
 	ipa_sysfs_deinit_stats();
 	ipa3_wigig_fini_sysfs_i();
+        if (ipa_kobj) {
+		sysfs_remove_group(ipa_kobj, &ipa_attr_group);
+		ipa_put_kobj();
+		ipa_kobj = NULL;
+	}
 }
 
 #endif
