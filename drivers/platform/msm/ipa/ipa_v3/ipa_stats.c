@@ -177,30 +177,33 @@ static int ipa_get_generic_stats(unsigned long arg)
 		ipa3_ctx->stats.page_recycle_stats[1].total_replenished;
 	generic_stats->pg_rec_stats.def_temp_repl_buff =
 		ipa3_ctx->stats.page_recycle_stats[1].tmp_alloc;
-	/* Exception stats */
-	generic_stats->excep_stats.excptn_type_none =
-		ipa3_ctx->stats.rx_excp_pkts[IPAHAL_PKT_STATUS_EXCEPTION_NONE];
-	generic_stats->excep_stats.excptn_type_deaggr =
-		ipa3_ctx->stats.rx_excp_pkts[IPAHAL_PKT_STATUS_EXCEPTION_DEAGGR];
-	generic_stats->excep_stats.excptn_type_iptype =
-		ipa3_ctx->stats.rx_excp_pkts[IPAHAL_PKT_STATUS_EXCEPTION_IPTYPE];
-	generic_stats->excep_stats.excptn_type_pkt_len =
-		ipa3_ctx->stats.rx_excp_pkts[
-			IPAHAL_PKT_STATUS_EXCEPTION_PACKET_LENGTH];
-	generic_stats->excep_stats.excptn_type_pkt_thrshld =
-		ipa3_ctx->stats.rx_excp_pkts[
-			IPAHAL_PKT_STATUS_EXCEPTION_PACKET_THRESHOLD];
-	generic_stats->excep_stats.excptn_type_frag_rule_miss =
-		ipa3_ctx->stats.rx_excp_pkts[
-			IPAHAL_PKT_STATUS_EXCEPTION_FRAG_RULE_MISS];
-	generic_stats->excep_stats.excptn_type_sw_flt =
-		ipa3_ctx->stats.rx_excp_pkts[IPAHAL_PKT_STATUS_EXCEPTION_SW_FILT];
-	generic_stats->excep_stats.excptn_type_nat =
-		ipa3_ctx->stats.rx_excp_pkts[IPAHAL_PKT_STATUS_EXCEPTION_NAT];
-	generic_stats->excep_stats.excptn_type_ipv6_ct =
-		ipa3_ctx->stats.rx_excp_pkts[IPAHAL_PKT_STATUS_EXCEPTION_IPV6CT];
-	generic_stats->excep_stats.excptn_type_csum =
-		ipa3_ctx->stats.rx_excp_pkts[IPAHAL_PKT_STATUS_EXCEPTION_CSUM];
+	/* Exception stats: sum per-exception-type counts across all rc clients */
+	memset(&generic_stats->excep_stats, 0, sizeof(generic_stats->excep_stats));
+	for (i = 0; i < MAX_RC_CLIENTS; i++) {
+		generic_stats->excep_stats.excptn_type_none +=
+			ipa3_ctx->stats.rx_excp_pkts[i][IPAHAL_PKT_STATUS_EXCEPTION_NONE];
+		generic_stats->excep_stats.excptn_type_deaggr +=
+			ipa3_ctx->stats.rx_excp_pkts[i][IPAHAL_PKT_STATUS_EXCEPTION_DEAGGR];
+		generic_stats->excep_stats.excptn_type_iptype +=
+			ipa3_ctx->stats.rx_excp_pkts[i][IPAHAL_PKT_STATUS_EXCEPTION_IPTYPE];
+		generic_stats->excep_stats.excptn_type_pkt_len +=
+			ipa3_ctx->stats.rx_excp_pkts[i][
+				IPAHAL_PKT_STATUS_EXCEPTION_PACKET_LENGTH];
+		generic_stats->excep_stats.excptn_type_pkt_thrshld +=
+			ipa3_ctx->stats.rx_excp_pkts[i][
+				IPAHAL_PKT_STATUS_EXCEPTION_PACKET_THRESHOLD];
+		generic_stats->excep_stats.excptn_type_frag_rule_miss +=
+			ipa3_ctx->stats.rx_excp_pkts[i][
+				IPAHAL_PKT_STATUS_EXCEPTION_FRAG_RULE_MISS];
+		generic_stats->excep_stats.excptn_type_sw_flt +=
+			ipa3_ctx->stats.rx_excp_pkts[i][IPAHAL_PKT_STATUS_EXCEPTION_SW_FILT];
+		generic_stats->excep_stats.excptn_type_nat +=
+			ipa3_ctx->stats.rx_excp_pkts[i][IPAHAL_PKT_STATUS_EXCEPTION_NAT];
+		generic_stats->excep_stats.excptn_type_ipv6_ct +=
+			ipa3_ctx->stats.rx_excp_pkts[i][IPAHAL_PKT_STATUS_EXCEPTION_IPV6CT];
+		generic_stats->excep_stats.excptn_type_csum +=
+			ipa3_ctx->stats.rx_excp_pkts[i][IPAHAL_PKT_STATUS_EXCEPTION_CSUM];
+	}
 	/* ODL EP stats */
 	if (ipa3_odl_ctx) {
 		generic_stats->odl_stats.rx_pkt = ipa3_odl_ctx->stats.odl_rx_pkt;

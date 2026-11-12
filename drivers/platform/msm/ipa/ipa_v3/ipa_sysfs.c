@@ -1646,7 +1646,7 @@ static ssize_t ip6_flt_hw_show(struct device *dev, struct device_attribute *attr
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *ubuf)
 {
 	int nbytes;
-	int i;
+	int i, j;
 	int cnt = 0;
 	uint connect = 0;
 
@@ -1729,13 +1729,19 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 		);
 	cnt += nbytes;
 
-	for (i = 0; i < IPAHAL_PKT_STATUS_EXCEPTION_MAX; i++) {
+	for (i = 0; i < MAX_RC_CLIENTS; i++) {
 		nbytes = scnprintf(dbg_buff + cnt,
 			IPA_MAX_MSG_LEN - cnt,
-			"lan_rx_excp[%u:%20s]=%u\n", i,
-			ipahal_pkt_status_exception_str(i),
-			ipa3_ctx->stats.rx_excp_pkts[i]);
+			"rc_client: %s\n", ipa_rc_client_names[i]);
 		cnt += nbytes;
+		for (j = 0; j < IPAHAL_PKT_STATUS_EXCEPTION_MAX; j++) {
+			nbytes = scnprintf(dbg_buff + cnt,
+				IPA_MAX_MSG_LEN - cnt,
+				"lan_rx_excp[%u:%20s]=%u\n", j,
+				ipahal_pkt_status_exception_str(j),
+				ipa3_ctx->stats.rx_excp_pkts[i][j]);
+			cnt += nbytes;
+		}
 	}
 
 	memcpy(ubuf, dbg_buff, cnt);
