@@ -1089,25 +1089,27 @@ int ipa3_qmi_filter_request_ex_send(
 		return -EINVAL;
 	}
 
-	for (i = 0; i < req->filter_spec_ex_list_len; i++) {
-		if ((req->filter_spec_ex_list[i].ip_type !=
-			QMI_IPA_IP_TYPE_V4_V01) &&
-			(req->filter_spec_ex_list[i].ip_type !=
-			QMI_IPA_IP_TYPE_V6_V01))
-			return -EINVAL;
-		if (req->filter_spec_ex_list[i].is_mux_id_valid == false)
-			return -EINVAL;
-		if ((req->filter_spec_ex_list[i].filter_action <=
-			QMI_IPA_FILTER_ACTION_INVALID_V01) ||
-			(req->filter_spec_ex_list[i].filter_action >
-			QMI_IPA_FILTER_ACTION_EXCEPTION_V01))
-			return -EINVAL;
+	if(req->filter_spec_ex_list_valid) {
+		for (i = 0; i < req->filter_spec_ex_list_len; i++) {
+			if ((req->filter_spec_ex_list[i].ip_type !=
+				QMI_IPA_IP_TYPE_V4_V01) &&
+				(req->filter_spec_ex_list[i].ip_type !=
+				QMI_IPA_IP_TYPE_V6_V01))
+				return -EINVAL;
+			if (req->filter_spec_ex_list[i].is_mux_id_valid == false)
+				return -EINVAL;
+			if ((req->filter_spec_ex_list[i].filter_action <=
+				QMI_IPA_FILTER_ACTION_INVALID_V01) ||
+				(req->filter_spec_ex_list[i].filter_action >
+				QMI_IPA_FILTER_ACTION_EXCEPTION_V01))
+				return -EINVAL;
 
-		if (ipa3_ctx->ipa_tiering_value & IPA_TIERING_DISABLE_NAT) {
-			if ((req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_SRC_NAT_V01) ||
-				(req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_DST_NAT_V01)) {
-			IPAWANDBG("rules with NAT action are disabled by IPA Tiering\n");
-			return -EINVAL;
+			if (ipa3_ctx->ipa_tiering_value & IPA_TIERING_DISABLE_NAT) {
+				if ((req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_SRC_NAT_V01) ||
+					(req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_DST_NAT_V01)) {
+				IPAWANDBG("rules with NAT action are disabled by IPA Tiering\n");
+				return -EINVAL;
+				}
 			}
 		}
 	}
