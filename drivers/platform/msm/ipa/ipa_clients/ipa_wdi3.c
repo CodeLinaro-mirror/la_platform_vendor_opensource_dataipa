@@ -510,7 +510,7 @@ int ipa_wdi_reg_intf_per_inst(
  	rx_prop[0].hdr_l2_type = in->hdr_info[0].hdr_type;
 	if (ipa_wdi_ctx_list[in->hdl]->wdi_version == IPA_WDI_6)
 		rx_prop[0].rdi = ipa_wdi_ctx_list[in->hdl]->rdi;
- 	if (in->is_meta_data_valid) {
+ 	if (in->is_meta_data_valid && rc_ctx) {
 		mutex_lock(&rc_ctx->rc_lock);
 		list_for_each_entry(wlan_intf, &ipa_rc_wlan_info.head, link) {
 			if(strcmp(wlan_intf->name, in->netdev_name) == 0) {
@@ -1212,17 +1212,19 @@ int ipa_wdi_cleanup_per_inst(ipa_wdi_hdl_t hdl)
 	}
 
 	num_hdr = ipa_wdi_ctx_list[hdl]->is_rx1_used ? 4 : 2;
-	mutex_lock(&rc_ctx->rc_lock);
-	/* clear HM wlan intf entries owned by this instance handle */
-	list_for_each_entry_safe(wlan_intf, tmp,
-		&ipa_rc_wlan_info.head, link) {
-		if (wlan_intf->hdl == hdl) {
-			list_del(&wlan_intf->link);
-			ipa_rc_wlan_info.size--;
-			kfree(wlan_intf);
+	if (rc_ctx) {
+		mutex_lock(&rc_ctx->rc_lock);
+		/* clear HM wlan intf entries owned by this instance handle */
+		list_for_each_entry_safe(wlan_intf, tmp,
+			&ipa_rc_wlan_info.head, link) {
+			if (wlan_intf->hdl == hdl) {
+				list_del(&wlan_intf->link);
+				ipa_rc_wlan_info.size--;
+				kfree(wlan_intf);
+			}
 		}
+		mutex_unlock(&rc_ctx->rc_lock);
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
 
 	/* clear interface list */
 	list_for_each_entry_safe(entry, next,
