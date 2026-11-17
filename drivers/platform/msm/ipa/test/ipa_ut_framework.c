@@ -71,19 +71,23 @@ static ssize_t ipa_ut_dbgfs_meta_test_write(struct file *file,
 
 
 static const struct file_operations ipa_ut_dbgfs_enable_fops = {
+	.owner = THIS_MODULE,
 	.read = ipa_ut_dbgfs_enable_read,
 	.write = ipa_ut_dbgfs_enable_write,
 };
 static const struct file_operations ipa_ut_dbgfs_test_fops = {
+	.owner = THIS_MODULE,
 	.read = ipa_ut_dbgfs_test_read,
 	.write = ipa_ut_dbgfs_test_write,
 };
 static const struct file_operations ipa_ut_dbgfs_all_test_fops = {
+	.owner = THIS_MODULE,
 	.open = ipa_ut_dbgfs_all_test_open,
 	.read = ipa_ut_dbgfs_meta_test_read,
 	.write = ipa_ut_dbgfs_meta_test_write,
 };
 static const struct file_operations ipa_ut_dbgfs_regression_test_fops = {
+	.owner = THIS_MODULE,
 	.open = ipa_ut_dbgfs_regression_test_open,
 	.read = ipa_ut_dbgfs_meta_test_read,
 	.write = ipa_ut_dbgfs_meta_test_write,
@@ -995,20 +999,20 @@ unlock_mutex:
 /**
  * ipa_ut_framework_destroy() - Destroy the UT framework info
  *
- * Disable it if enabled.
- * Remove the debugfs entries using the root entry
+ * Remove debugfs entries and drain queued test work.
  */
 static void ipa_ut_framework_destroy(void)
 {
 	IPA_UT_DBG("Entry\n");
 
-	mutex_lock(&ipa_ut_ctx->lock);
-	destroy_workqueue(ipa_ut_ctx->wq);
-	if (ipa_ut_ctx->enabled)
-		ipa_ut_framework_disable();
 	if (ipa_ut_ctx->inited)
 		debugfs_remove_recursive(ipa_ut_ctx->test_dbgfs_root);
-	mutex_unlock(&ipa_ut_ctx->lock);
+	/*
+	 * Removing debugfs prevents new tests from being queued. Drain existing
+	 * work without holding ipa_ut_ctx->lock, which each test worker needs.
+	 */
+	if (ipa_ut_ctx->wq)
+		destroy_workqueue(ipa_ut_ctx->wq);
 }
 
 /**

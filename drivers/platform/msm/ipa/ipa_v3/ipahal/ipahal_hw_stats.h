@@ -32,6 +32,19 @@
 #define IPAHAL_PIPE_REG_NUM NUM_VARS_FOR_BITS(u32, IPAHAL_PIPES_NUM)
 
 #define IPAHAL_NAT_CT_MAX_COUNTERS 1024
+#define IPAHAL_NAT_CT_CFG_BYTES (IPAHAL_NAT_CT_MAX_COUNTERS / 8)
+
+/* One Ethernet-header accounting bit per 1-based shared NAT/CT counter. */
+struct ipahal_stats_nat_ct_cfg {
+	u8 eth_header_bitmap[IPAHAL_NAT_CT_CFG_BYTES];
+};
+
+int ipahal_stats_nat_ct_cfg_set(struct ipahal_stats_nat_ct_cfg *cfg,
+	u16 counter_index, bool count_eth_header);
+
+struct ipahal_stats_init_pyld *ipahal_stats_generate_nat_ct_cfg_pyld(
+	const struct ipahal_stats_nat_ct_cfg *cfg, u16 max_counters,
+	bool is_atomic_ctx);
 
 /*
  * Field packing for the "max counters" registers. Each such register holds two

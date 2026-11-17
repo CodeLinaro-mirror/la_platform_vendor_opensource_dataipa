@@ -16,7 +16,7 @@
 #define IPA_INIT_DROP_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 3)
 #define IPA_INIT_TETH_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 5)
 #define IPA_INIT_QUOTA_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 3)
-#define IPA_INIT_NAT_CT_STATS_MAX_CMD_NUM 12
+#define IPA_INIT_NAT_CT_STATS_MAX_CMD_NUM 15
 #ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
 #define IPA_TETH_STATS_WA_REG_IDX 2
 #define IPA_TETH_STATS_WA_DUMMY_SRC_MASK 0xFFFFFFFF
@@ -3768,13 +3768,24 @@ int ipa_reset_all_drop_stats(void)
 int ipa_init_nat_ct_stats(void)
 {
 	struct ipahal_stats_init_pyld *pyld;
+	struct ipahal_stats_init_pyld *cfg_pyld = NULL;
+	struct ipahal_stats_nat_ct_cfg cfg = { { 0 } };
+	struct {
+		u32 size;
+		dma_addr_t system_addr;
+		u32 local_addr;
+	} cfg_dma_cmds[3];
+	struct ipahal_imm_cmd_pyld *cfg_cmd_pyld[ARRAY_SIZE(cfg_dma_cmds)] =
+		{ NULL };
+	struct ipa_hw_stats_nat_ct *nat_ct;
 	struct ipahal_imm_cmd_dma_shared_mem cmd = { 0 };
 	struct ipahal_imm_cmd_pyld *cmd_pyld = NULL;
 	struct ipahal_imm_cmd_register_write reg_write = {0};
 	struct ipahal_imm_cmd_pyld *reg_write_pyld[10] = {0};
 	struct ipahal_imm_cmd_pyld *coal_cmd_pyld = NULL;
 	struct ipa3_desc desc[IPA_INIT_NAT_CT_STATS_MAX_CMD_NUM] = { {0} };
-	dma_addr_t dma_address;
+	dma_addr_t dma_address, cfg_dma_address;
+	u32 entry_size;
 	int ret;
 	int num_cmd = 0;
 	int i;
@@ -3785,8 +3796,30 @@ int ipa_init_nat_ct_stats(void)
 	if (!(ipa3_ctx->hw_stats && ipa3_ctx->hw_stats->enabled))
 		return 0;
 
-	ipa3_ctx->hw_stats->nat_ct.init.max_counters =
-		IPA_MEM_PART(nat_ct_stats_counters_size) / 32;
+	nat_ct = &ipa3_ctx->hw_stats->nat_ct;
+	entry_size = ipahal_stats_get_hw_entry_size(IPAHAL_HW_STATS_NAT_CT);
+	if (IPA_MEM_PART(nat_ct_stats_counters_size) % entry_size) {
+		IPAERR("NAT/CT SRAM partition size %u not a multiple of %u\n",
+			IPA_MEM_PART(nat_ct_stats_counters_size), entry_size);
+		ret = -EINVAL;
+		goto clear_capacity;
+	}
+	/*
+	 * Both CFG partitions must be exactly one bitmap so the boot-time CFG
+	 * DMA fully initializes each partition.
+	 */
+	if (IPA_MEM_PART(nat_ct_stats_cfg_size) != IPAHAL_NAT_CT_CFG_BYTES ||
+	    IPA_MEM_PART(nat_ct_drop_stats_cfg_size) !=
+		    IPAHAL_NAT_CT_CFG_BYTES) {
+		IPAERR("invalid NAT/CT CFG partition sizes %u/%u (expected %u)\n",
+			IPA_MEM_PART(nat_ct_stats_cfg_size),
+			IPA_MEM_PART(nat_ct_drop_stats_cfg_size),
+			IPAHAL_NAT_CT_CFG_BYTES);
+		ret = -EINVAL;
+		goto clear_capacity;
+	}
+	nat_ct->init.max_counters =
+		IPA_MEM_PART(nat_ct_stats_counters_size) / entry_size;
 
 	IPADBG("max_counters = %d\n",
 		ipa3_ctx->hw_stats->nat_ct.init.max_counters);
@@ -3795,7 +3828,20 @@ int ipa_init_nat_ct_stats(void)
 		&ipa3_ctx->hw_stats->nat_ct.init, false);
 	if (!pyld) {
 		IPAERR("failed to generate pyld\n");
-		return -EPERM;
+		ret = -ENOMEM;
+		goto clear_capacity;
+	}
+
+	/*
+	 * Drop counters use the same entry format and max_counters as the
+	 * normal counters, so the same zeroed init payload initializes both.
+	 */
+	if (pyld->len > IPA_MEM_PART(nat_ct_drop_stats_counters_size)) {
+		IPAERR("NAT/CT drop SRAM partition too small %u < %u\n",
+			IPA_MEM_PART(nat_ct_drop_stats_counters_size),
+			pyld->len);
+		ret = -EINVAL;
+		goto destroy_init_pyld;
 	}
 
 	dma_address = dma_map_single(ipa3_ctx->pdev,
@@ -3808,6 +3854,21 @@ int ipa_init_nat_ct_stats(void)
 		goto destroy_init_pyld;
 	}
 
+	cfg_pyld = ipahal_stats_generate_nat_ct_cfg_pyld(&cfg,
+		IPAHAL_NAT_CT_MAX_COUNTERS, false);
+	if (!cfg_pyld) {
+		IPAERR("failed to generate NAT/CT cfg pyld\n");
+		ret = -ENOMEM;
+		goto unmap;
+	}
+	cfg_dma_address = dma_map_single(ipa3_ctx->pdev, cfg_pyld->data,
+		cfg_pyld->len, DMA_TO_DEVICE);
+	if (dma_mapping_error(ipa3_ctx->pdev, cfg_dma_address)) {
+		IPAERR("failed to DMA map NAT/CT cfg pyld\n");
+		ret = -EPERM;
+		goto destroy_cfg_pyld;
+	}
+
 	/* IC to close the coal frame before HPS Clear if coal is enabled */
 	if (ipa_get_ep_mapping(IPA_CLIENT_APPS_WAN_COAL_CONS) !=
 		IPA_EP_NOT_ALLOCATED && !ipa3_ctx->ulso_wa) {
@@ -3815,7 +3876,7 @@ int ipa_init_nat_ct_stats(void)
 		if (!coal_cmd_pyld) {
 			IPAERR("failed to construct coal close IC\n");
 			ret = -ENOMEM;
-			goto unmap;
+			goto unmap_cfg;
 		}
 		ipa3_init_imm_cmd_desc(&desc[num_cmd], coal_cmd_pyld);
 		num_cmd++;
@@ -4022,6 +4083,33 @@ int ipa_init_nat_ct_stats(void)
 	desc[num_cmd].type = IPA_IMM_CMD_DESC;
 	num_cmd++;
 
+	/* 12. Normal CFG; 13. drop counters; 14. drop CFG payloads */
+	cfg_dma_cmds[0].size = cfg_pyld->len;
+	cfg_dma_cmds[0].system_addr = cfg_dma_address;
+	cfg_dma_cmds[0].local_addr = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_stats_cfg_ofst);
+	cfg_dma_cmds[1].size = pyld->len;
+	cfg_dma_cmds[1].system_addr = dma_address;
+	cfg_dma_cmds[1].local_addr = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_drop_stats_counters_ofst);
+	cfg_dma_cmds[2].size = cfg_pyld->len;
+	cfg_dma_cmds[2].system_addr = cfg_dma_address;
+	cfg_dma_cmds[2].local_addr = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_drop_stats_cfg_ofst);
+	for (i = 0; i < ARRAY_SIZE(cfg_cmd_pyld); i++) {
+		cmd.size = cfg_dma_cmds[i].size;
+		cmd.system_addr = cfg_dma_cmds[i].system_addr;
+		cmd.local_addr = cfg_dma_cmds[i].local_addr;
+		cfg_cmd_pyld[i] = ipahal_construct_imm_cmd(
+			IPA_IMM_CMD_DMA_SHARED_MEM, &cmd, false);
+		if (!cfg_cmd_pyld[i]) {
+			IPAERR("failed to construct dma_shared_mem imm cmd\n");
+			ret = -ENOMEM;
+			goto destroy_imm;
+		}
+		ipa3_init_imm_cmd_desc(&desc[num_cmd++], cfg_cmd_pyld[i]);
+	}
+
 	ret = ipa3_send_cmd(num_cmd, desc);
 	if (ret) {
 		IPAERR("failed to send immediate command (error %d)\n", ret);
@@ -4031,6 +4119,9 @@ int ipa_init_nat_ct_stats(void)
 	ret = 0;
 
 destroy_imm:
+	for (i = 0; i < ARRAY_SIZE(cfg_cmd_pyld); i++)
+		if (cfg_cmd_pyld[i])
+			ipahal_destroy_imm_cmd(cfg_cmd_pyld[i]);
 	if (cmd_pyld)
 		ipahal_destroy_imm_cmd(cmd_pyld);
 	for (i = 0; i < ARRAY_SIZE(reg_write_pyld); i++)
@@ -4038,10 +4129,19 @@ destroy_imm:
 			ipahal_destroy_imm_cmd(reg_write_pyld[i]);
 	if (coal_cmd_pyld)
 		ipahal_destroy_imm_cmd(coal_cmd_pyld);
+unmap_cfg:
+	dma_unmap_single(ipa3_ctx->pdev, cfg_dma_address, cfg_pyld->len,
+		DMA_TO_DEVICE);
+destroy_cfg_pyld:
+	ipahal_destroy_stats_init_pyld(cfg_pyld);
 unmap:
 	dma_unmap_single(ipa3_ctx->pdev, dma_address, pyld->len, DMA_TO_DEVICE);
 destroy_init_pyld:
 	ipahal_destroy_stats_init_pyld(pyld);
+clear_capacity:
+	/* Capacity stays published only if counters and CFG were initialized. */
+	if (ret)
+		nat_ct->init.max_counters = 0;
 	return ret;
 }
 

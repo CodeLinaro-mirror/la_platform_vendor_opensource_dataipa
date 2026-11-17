@@ -2799,10 +2799,180 @@ static int ipa_test_hw_stats_hit_quota(void *priv)
 
 
 
+#define NAT_CT_ASSERT(cond, msg) \
+	do { \
+		if (!(cond)) { \
+			IPA_UT_ERR("%s\n", msg); \
+			rc = -EINVAL; \
+			goto restore; \
+		} \
+	} while (0)
+
+/* Pure HAL coverage, including every shared v4/v6 counter bit. */
+static int ipa_test_hw_stats_nat_ct_cfg_hal(void *priv)
+{
+	struct ipahal_stats_nat_ct_cfg cfg = { { 0 } }, before;
+	struct ipahal_stats_init_nat_ct init = {
+		.max_counters = IPAHAL_NAT_CT_MAX_COUNTERS,
+	};
+	struct ipahal_stats_init_pyld *counters = NULL, *payload = NULL;
+	struct ipahal_stats_init_pyld *invalid[3] = { NULL };
+	int rc = 0, id, byte, i;
+
+	/* Exhaustive mapping includes the 1/8/9/1024 boundary cases. */
+	for (id = 1; id <= IPAHAL_NAT_CT_MAX_COUNTERS; id++) {
+		NAT_CT_ASSERT(!ipahal_stats_nat_ct_cfg_set(&cfg, id, true),
+			"valid counter bit rejected");
+		for (byte = 0; byte < IPAHAL_NAT_CT_CFG_BYTES; byte++)
+			NAT_CT_ASSERT(cfg.eth_header_bitmap[byte] ==
+				(byte == (id - 1) / 8 ? BIT((id - 1) % 8) : 0),
+				"counter mapping or neighbor preservation failed");
+		NAT_CT_ASSERT(!ipahal_stats_nat_ct_cfg_set(&cfg, id, false),
+			"counter bit clear failed");
+	}
+	memset(&cfg, 0xff, sizeof(cfg));
+	NAT_CT_ASSERT(!ipahal_stats_nat_ct_cfg_set(&cfg, 8, false),
+		"populated bitmap clear failed");
+	NAT_CT_ASSERT(cfg.eth_header_bitmap[0] == 0x7f &&
+		cfg.eth_header_bitmap[1] == 0xff,
+		"clear changed neighboring bits");
+	before = cfg;
+	NAT_CT_ASSERT(ipahal_stats_nat_ct_cfg_set(&cfg, 0, true) == -EINVAL &&
+		ipahal_stats_nat_ct_cfg_set(&cfg, 1025, false) == -EINVAL &&
+		ipahal_stats_nat_ct_cfg_set(NULL, 1, true) == -EINVAL &&
+		!memcmp(&before, &cfg, sizeof(cfg)),
+		"invalid CFG input accepted or changed bitmap");
+
+	counters = ipahal_stats_generate_init_pyld(IPAHAL_HW_STATS_NAT_CT,
+		&init, false);
+	NAT_CT_ASSERT(counters && counters->len == 0x8000,
+		"counter payload must be exactly 1024 x 32 bytes");
+	NAT_CT_ASSERT(counters->len <= IPA_MEM_PART(nat_ct_stats_counters_size),
+		"counter initialization overruns SRAM");
+	NAT_CT_ASSERT(!memchr_inv(counters->data, 0, counters->len),
+		"counter initialization is not zeroed");
+	payload = ipahal_stats_generate_nat_ct_cfg_pyld(&cfg, 1024, false);
+	NAT_CT_ASSERT(payload && payload->len == 0x80 &&
+		!memcmp(payload->data, cfg.eth_header_bitmap, payload->len),
+		"full CFG payload length or contents incorrect");
+	ipahal_destroy_stats_init_pyld(payload);
+	payload = ipahal_stats_generate_nat_ct_cfg_pyld(&cfg, 9, false);
+	NAT_CT_ASSERT(payload && payload->len == 2 &&
+		payload->data[0] == 0x7f && payload->data[1] == 1,
+		"short CFG payload or unused high bits incorrect");
+	ipahal_destroy_stats_init_pyld(payload);
+	payload = NULL;
+	invalid[0] = ipahal_stats_generate_nat_ct_cfg_pyld(&cfg, 0, false);
+	invalid[1] = ipahal_stats_generate_nat_ct_cfg_pyld(&cfg, 1025, false);
+	invalid[2] = ipahal_stats_generate_nat_ct_cfg_pyld(NULL, 1024, false);
+	NAT_CT_ASSERT(!invalid[0] && !invalid[1] && !invalid[2],
+		"invalid CFG payload input accepted");
+	memset(&cfg, 0, sizeof(cfg));
+	payload = ipahal_stats_generate_nat_ct_cfg_pyld(&cfg, 1024, false);
+	NAT_CT_ASSERT(payload && payload->len == 0x80 &&
+		!memchr_inv(payload->data, 0, payload->len),
+		"boot CFG payload must be fully zeroed");
+restore:
+	for (i = 0; i < ARRAY_SIZE(invalid); i++)
+		if (invalid[i])
+			ipahal_destroy_stats_init_pyld(invalid[i]);
+	if (payload)
+		ipahal_destroy_stats_init_pyld(payload);
+	if (counters)
+		ipahal_destroy_stats_init_pyld(counters);
+	return rc;
+}
+
+/* Read-only: safe with active flows; verify both CFG SRAM regions. */
+static int ipa_test_hw_stats_nat_ct_cfg_hw(void *priv)
+{
+	struct ipa_hw_stats_nat_ct *nat_ct;
+	struct ipahal_stats_nat_ct_cfg actual;
+	void __iomem *sram = NULL;
+	phys_addr_t phys;
+	u32 base, drop_base;
+	int rc = 0;
+
+	if (!ipa3_ctx->hw_stats || !ipa3_ctx->hw_stats->enabled) {
+		IPA_UT_ERR("HW statistics unavailable\n");
+		return -EINVAL;
+	}
+	nat_ct = &ipa3_ctx->hw_stats->nat_ct;
+	NAT_CT_ASSERT(nat_ct->init.max_counters,
+		"NAT/CT statistics not initialized");
+	NAT_CT_ASSERT(IPA_MEM_PART(nat_ct_stats_counters_size) == 0x8000 &&
+		IPA_MEM_PART(nat_ct_stats_cfg_size) ==
+			IPAHAL_NAT_CT_CFG_BYTES &&
+		IPA_MEM_PART(nat_ct_drop_stats_cfg_size) ==
+			IPAHAL_NAT_CT_CFG_BYTES &&
+		IPA_MEM_PART(nat_ct_stats_counters_ofst) +
+			IPA_MEM_PART(nat_ct_stats_counters_size) ==
+			IPA_MEM_PART(nat_ct_stats_cfg_ofst) &&
+		IPA_MEM_PART(nat_ct_stats_cfg_ofst) +
+			IPA_MEM_PART(nat_ct_stats_cfg_size) ==
+			IPA_MEM_PART(nat_ct_drop_stats_counters_ofst) &&
+		IPA_MEM_PART(nat_ct_drop_stats_counters_ofst) +
+			IPA_MEM_PART(nat_ct_drop_stats_counters_size) ==
+			IPA_MEM_PART(nat_ct_drop_stats_cfg_ofst) &&
+		IPA_MEM_PART(nat_ct_drop_stats_cfg_ofst) +
+			IPA_MEM_PART(nat_ct_drop_stats_cfg_size) ==
+			IPA_MEM_PART(fnr_drop_counters_ofst),
+		"NAT/CT counter/CFG partition mismatch");
+	base = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_stats_cfg_ofst);
+	drop_base = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_drop_stats_cfg_ofst);
+	NAT_CT_ASSERT(ipahal_read_reg(IPA_STAT_NAT_AND_CONN_TRACK_IPV4_CFG_BASE) ==
+		base &&
+		ipahal_read_reg(IPA_STAT_NAT_AND_CONN_TRACK_IPV6_CFG_BASE) == base,
+		"IPv4/IPv6 CFG bases do not share the normal CFG region");
+	NAT_CT_ASSERT(ipahal_read_reg(
+		IPA_DROP_STAT_NAT_AND_CONN_TRACK_IPV4_CFG_BASE) == drop_base &&
+		ipahal_read_reg(
+		IPA_DROP_STAT_NAT_AND_CONN_TRACK_IPV6_CFG_BASE) == drop_base,
+		"IPv4/IPv6 CFG bases do not share the drop CFG region");
+	phys = ipa3_ctx->ipa_wrapper_base + ipa3_ctx->ctrl->ipa_reg_base_ofst +
+		ipahal_get_reg_n_ofst(IPA_SW_AREA_RAM_DIRECT_ACCESS_n,
+			ipa3_ctx->smem_restricted_bytes / 4) +
+		IPA_MEM_PART(nat_ct_stats_cfg_ofst);
+	sram = ioremap(phys, sizeof(actual));
+	NAT_CT_ASSERT(sram, "CFG SRAM mapping failed");
+	memcpy_fromio(&actual, sram, sizeof(actual));
+	NAT_CT_ASSERT(!memchr_inv(&actual, 0, sizeof(actual)),
+		"normal CFG SRAM was not fully zeroed at boot");
+	iounmap(sram);
+	sram = NULL;
+	phys = ipa3_ctx->ipa_wrapper_base + ipa3_ctx->ctrl->ipa_reg_base_ofst +
+		ipahal_get_reg_n_ofst(IPA_SW_AREA_RAM_DIRECT_ACCESS_n,
+			ipa3_ctx->smem_restricted_bytes / 4) +
+		IPA_MEM_PART(nat_ct_drop_stats_cfg_ofst);
+	sram = ioremap(phys, sizeof(actual));
+	NAT_CT_ASSERT(sram, "drop CFG SRAM mapping failed");
+	memcpy_fromio(&actual, sram, sizeof(actual));
+	NAT_CT_ASSERT(!memchr_inv(&actual, 0, sizeof(actual)),
+		"drop CFG SRAM was not fully zeroed at boot");
+restore:
+	if (sram)
+		iounmap(sram);
+	return rc;
+}
+
+#undef NAT_CT_ASSERT
+
 /* Suite definition block */
 IPA_UT_DEFINE_SUITE_START(hw_stats, "HW stats test",
 	ipa_test_hw_stats_suite_setup, ipa_test_hw_stats_suite_teardown)
 {
+	IPA_UT_ADD_TEST(nat_ct_cfg_hal,
+		"NAT/CT CFG packing, boundaries and bounded init payloads",
+		ipa_test_hw_stats_nat_ct_cfg_hal, true,
+		IPA_HW_v7_0, IPA_HW_MAX),
+
+	IPA_UT_ADD_TEST(nat_ct_cfg_hw,
+		"NAT/CT regular/drop CFG base registers and SRAM",
+		ipa_test_hw_stats_nat_ct_cfg_hw, false,
+		IPA_HW_v7_0, IPA_HW_MAX),
+
 	IPA_UT_ADD_TEST(verify_wide_counter_index,
 		"Verify widened v7 FnR counter index",
 		ipa_test_hw_stats_verify_wide_counter_index, true,

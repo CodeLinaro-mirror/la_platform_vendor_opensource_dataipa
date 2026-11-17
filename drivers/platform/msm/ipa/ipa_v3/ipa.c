@@ -17714,11 +17714,15 @@ subsys_initcall(ipa_module_init);
 
 static void __exit ipa_module_exit(void)
 {
+	/* Stop and drain IPA unit tests before tearing down driver state. */
+	ipa_ut_module_exit();
+
 	/*
-	 * Unhook the GSI diag sink BEFORE anything else: gsi.ko outlives ipa.ko
-	 * (ipa depends on gsi), so a GSIDBG/GSIERR after this point must not call
-	 * ipa3_diag_log_write in about-to-be-freed ipa.ko text. Then tear down
-	 * /dev/diag_ipa so its fops are gone before the module text is unmapped.
+	 * After stopping the unit tests, unhook the GSI diag sink before any other
+	 * teardown: gsi.ko outlives ipa.ko (ipa depends on gsi), so a
+	 * GSIDBG/GSIERR after this point must not call ipa3_diag_log_write in
+	 * about-to-be-freed ipa.ko text. Then tear down /dev/diag_ipa so its fops
+	 * are gone before the module text is unmapped.
 	 */
 	gsi_register_diag_sink(NULL);
 	ipa3_diag_log_cleanup();
