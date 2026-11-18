@@ -3369,7 +3369,7 @@ int ipa_delete_route_rule(bool lan2lan, int rt_rule_hdl, enum ipa_ip_type ip)
 	if (rt_rule == NULL)
 	{
 		IPA_BE_ERR("unable to allocate memory for del route rule\n");
-		return false;
+		return -ENOMEM;
 	}
 
 	memset(rt_rule, 0, len);
@@ -3383,10 +3383,13 @@ int ipa_delete_route_rule(bool lan2lan, int rt_rule_hdl, enum ipa_ip_type ip)
 
 	IPA_BE_DBG("Entry ip type %d\n", rt_rule->ip);
 	if (ipa3_del_rt_rule((struct ipa_ioc_del_rt_rule *)rt_rule)) {
-			retval = -EFAULT;
-		}
+		IPA_BE_ERR("Failed to delete route rule hdl %d\n", rt_rule_hdl);
+		retval = -EFAULT;
+	} else {
+		IPA_BE_DBG("Delete route rule hdl %d successfully\n", rt_rule_hdl);
+	}
 
-	IPA_BE_DBG("Delete route rule hdl %d successfully\n", rt_rule_hdl);
+	kfree(rt_rule);
 	return retval;
 }
 

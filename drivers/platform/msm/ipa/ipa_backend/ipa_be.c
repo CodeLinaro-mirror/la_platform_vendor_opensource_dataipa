@@ -2486,6 +2486,160 @@ void ipa_be_cleanup_tc_bitmap_rules(const char *dev_name,
 	}
 }
 
+/* Installed filter of a newly added TC on this interface that owns exactly
+ * one HW rule? */
+static bool ipa_be_qos_rehome_match(const struct ipa3_qos_config_node *node,
+				    const char *dev_name, enum ipa_ip_type ip,
+				    uint32_t added_tcs)
+{
+	static const uint8_t null_mac[IPA_MAC_ADDR_SIZE] = {0};
+	static const uint32_t null_v6[4] = {0};
+	const struct ipa_ioc_qos_config *cfg = &node->config;
+
+	if (cfg->ip_type != (uint8_t)ip || node->num_rules != 1)
+		return false;
+	if (strncmp(cfg->dev_name, dev_name, sizeof(cfg->dev_name)))
+		return false;
+	if (!(added_tcs & (1U << cfg->traffic_class)))
+		return false;
+	/* A dst MAC without a VLAN installs one rule per client. */
+	if (memcmp(cfg->dst_mac_addr, null_mac, IPA_MAC_ADDR_SIZE))
+		return cfg->vlan_count > 0;
+	return cfg->dst_ip_addr ||
+	       memcmp(cfg->dst_v6_ip_addr, null_v6, sizeof(null_v6));
+}
+
+/* Replace the sole HW rule of filter @qos_id with @to, if it still holds
+ * @from_hdl. Return: true if swapped. */
+static bool ipa_be_qos_swap_sole_rule(uint32_t qos_id, uint32_t from_hdl,
+				      const struct ipa3_qos_hw_rule *to)
+{
+	struct ipa3_qos_config_node *node;
+	bool swapped = false;
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
+		if (node->qos_id != qos_id)
+			continue;
+		if (node->num_rules == 1 && node->rules[0].rule_hdl == from_hdl) {
+			node->rules[0] = *to;
+			ipa_be_qos_mirror_primary(node);
+			swapped = true;
+		}
+		break;
+	}
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+	return swapped;
+}
+
+/*
+ * Move installed rules of newly added TCs onto the TC pipe. A rule installed
+ * while no pipe carried its TC fell back to the BE pipe, and nothing else
+ * re-resolves its pipe once the TC comes back.
+ *
+ * Only filters owning exactly one HW rule are moved; per-client filters are
+ * left on their current pipe.
+ *
+ * Return: 0, or -EAGAIN if any rule could not be moved.
+ */
+static int ipa_be_qos_rehome_tc_rules(const char *dev_name,
+				      enum ipa_ip_type ip,
+				      uint32_t added_tcs)
+{
+	struct ipa3_qos_config_node *node;
+	struct rehome_task {
+		uint32_t qos_id;
+		struct ipa3_qos_hw_rule old;
+		struct ipa_ioc_qos_config config;
+	} *tasks;
+	int n = 0, i, count = 0, failures = 0;
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list)
+		if (ipa_be_qos_rehome_match(node, dev_name, ip, added_tcs))
+			count++;
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	if (!count)
+		return 0;
+
+	tasks = kcalloc(count, sizeof(*tasks), GFP_KERNEL);
+	if (!tasks) {
+		IPA_BE_ERR("No memory to move %d QoS rule(s) to the TC pipe on %s\n",
+			   count, dev_name);
+		return -EAGAIN;
+	}
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
+		if (n >= count)
+			break;
+		if (!ipa_be_qos_rehome_match(node, dev_name, ip, added_tcs))
+			continue;
+		tasks[n].qos_id = node->qos_id;
+		tasks[n].old = node->rules[0];
+		tasks[n].config = node->config;
+		n++;
+	}
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	for (i = 0; i < n; i++) {
+		struct ipa_ioc_qos_config *cfg = &tasks[i].config;
+		struct ipa3_qos_hw_rule *rules = NULL;
+		struct ipa3_qos_hw_rule new_rule;
+		uint16_t num_rules = 0;
+		int ret;
+
+		/* Install the new rule before deleting the old one, so the flow
+		 * is never left without a QoS rule. */
+		cfg->qos_rule_hdl = 0;
+		cfg->proc_ctx_hdl = 0;
+		ret = ipa_be_install_qos_route_rule(cfg, &rules, &num_rules,
+						    NULL, 0);
+		if (ret || num_rules != 1) {
+			IPA_BE_ERR("Failed to move QoS rule hdl %u (TC %u) to the TC pipe on %s (ret=%d rules=%u); keeping it\n",
+				   tasks[i].old.rule_hdl, cfg->traffic_class,
+				   dev_name, ret, num_rules);
+			ipa_be_qos_discard_rules(rules, num_rules);
+			kfree(rules);
+			failures++;
+			continue;
+		}
+		new_rule = rules[0];
+		kfree(rules);
+
+		if (!ipa_be_qos_swap_sole_rule(tasks[i].qos_id,
+					       tasks[i].old.rule_hdl, &new_rule)) {
+			/* Filter was deleted or reinstalled meanwhile. */
+			ipa_be_qos_discard_rules(&new_rule, 1);
+			continue;
+		}
+
+		if (ipa_delete_route_rule(false, tasks[i].old.rule_hdl, ip)) {
+			IPA_BE_ERR("Failed to delete QoS rule hdl %u while moving TC %u on %s\n",
+				   tasks[i].old.rule_hdl, cfg->traffic_class,
+				   dev_name);
+			failures++;
+			/* Old rule is still in HW: put it back in the node and
+			 * drop the new one instead. */
+			ipa_be_qos_swap_sole_rule(tasks[i].qos_id,
+						  new_rule.rule_hdl,
+						  &tasks[i].old);
+			ipa_be_qos_discard_rules(&new_rule, 1);
+			continue;
+		}
+
+		IPA_BE_DBG("Moved QoS rule for TC %u on %s to the TC pipe: hdl %u -> %u\n",
+			   cfg->traffic_class, dev_name, tasks[i].old.rule_hdl,
+			   new_rule.rule_hdl);
+		if (tasks[i].old.proc_ctx_hdl)
+			__ipa3_release_hdr_proc_ctx(tasks[i].old.proc_ctx_hdl);
+		ipa_be_qos_retime_on_rule_del(tasks[i].old.iface);
+	}
+	kfree(tasks);
+	return failures ? -EAGAIN : 0;
+}
+
 /**
  * ipa_be_install_tc_bitmap_rules - install QoS route rules for traffic
  * classes newly added to a pipe's tc_bmap.
@@ -2493,7 +2647,8 @@ void ipa_be_cleanup_tc_bitmap_rules(const char *dev_name,
  * Called after tc_bmap is updated to opportunistically install routing rules
  * for cached QoS configs whose TC is now covered by the pipe.  Rules that
  * could not be installed when the QoS config was first added (because no
- * pipe had the TC bit set) are retried here.
+ * pipe had the TC bit set) are retried here, and rules already installed on
+ * a fallback pipe are moved to the TC pipe.
  *
  * @dev_name:  interface name
  * @ip:        IP type of the TX property being updated
@@ -2509,6 +2664,7 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 		struct ipa3_qos_config_node *orig;
 	} *tasks;
 	int n = 0, i, failed_count = 0, task_count = 0;
+	int rehome_ret;
 	size_t dev_name_len;
 
 	if (!added_tcs || !dev_name || !ipa3_ctx)
@@ -2517,6 +2673,8 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 	dev_name_len = strnlen(dev_name, IPA_RESOURCE_NAME_MAX);
 	if (dev_name_len == 0 || dev_name_len >= IPA_RESOURCE_NAME_MAX)
 		return -EINVAL;
+
+	rehome_ret = ipa_be_qos_rehome_tc_rules(dev_name, ip, added_tcs);
 
 	/* First pass: count matching rules to allocate exactly what's needed. */
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
@@ -2535,7 +2693,7 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
 	if (!task_count)
-		return 0;
+		return rehome_ret;
 
 	tasks = kcalloc(task_count, sizeof(*tasks), GFP_KERNEL);
 	if (!tasks) {
@@ -2626,7 +2784,7 @@ int ipa_be_install_tc_bitmap_rules(const char *dev_name,
 	 * has already committed the new bitmap; any failed rules will be retried
 	 * the next time the TC bitmap is updated for this interface. */
 	kfree(tasks);
-	return failed_count ? -EAGAIN : 0;
+	return (failed_count || rehome_ret) ? -EAGAIN : 0;
 }
 
 /**
