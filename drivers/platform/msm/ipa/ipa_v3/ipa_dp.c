@@ -2085,6 +2085,10 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	}
 
 	ep = &ipa3_ctx->ep[clnt_hdl];
+	if (!ep->sys) {
+		IPAERR("endpoint %u has no system context\n", clnt_hdl);
+		return -EINVAL;
+	}
 
 	if (!ep->keep_ipa_awake)
 		IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
@@ -2157,7 +2161,7 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 		netif_napi_del(&ep->sys->napi_rx);
 	}
 
-	if (ep->client == IPA_CLIENT_APPS_WAN_LOW_LAT_CONS && ep->sys)
+	if (ep->client == IPA_CLIENT_APPS_WAN_LOW_LAT_CONS)
 		tasklet_kill(&ep->sys->tasklet);
 
 	/*
