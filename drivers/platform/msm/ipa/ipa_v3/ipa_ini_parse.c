@@ -70,6 +70,10 @@ void ipa_ini_set_all_defaults(struct ipa3_plat_drv_res *drv_res)
 	drv_res->napi_threaded_ini = -1;
 	drv_res->napi_defer_hard_irqs_ini = -1;
 	drv_res->napi_gro_flush_timeout_ini = -1;
+	drv_res->ipa_lan_coal_page_pool_sz_factor = 0;
+	drv_res->ipa_lan_coal_temp_pool_sz_factor = 0;
+	drv_res->ipa_lan_cmn_page_pool_sz_factor = 0;
+	drv_res->ipa_lan_cmn_temp_pool_sz_factor = 0;
 }
 
 /* Valid range is [0, IPA_STATS_COUNTER_DEFAULT]; out-of-range falls back to the default. */
@@ -616,6 +620,52 @@ static int ipa_param_handler(const char *key_store,
 						drv_res->napi_gro_flush_timeout_ini = value;
 					} else {
 						IPAERR("Invalid ipa_napi_gro_flush_timeout value '%s'\n", value_store);
+					}
+					break;
+				case IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_INI:
+					status = CONVERT_TO_UINT(value_store, value);
+					if (!status && value >= 1 &&
+						value <= IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_MAX) {
+						IPADBG("ipa_lan_coal_page_pool_sz_factor '%s' is %u", value_store, value);
+						drv_res->ipa_lan_coal_page_pool_sz_factor = value;
+					} else {
+						IPAERR("Invalid ipa_lan_coal_page_pool_sz_factor value '%s' (1..%d), using default %d\n",
+							value_store, IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_MAX,
+							IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR);
+					}
+					break;
+				case IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_INI:
+					status = CONVERT_TO_UINT(value_store, value);
+					if (!status && value >= 1 &&
+						value <= IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_MAX) {
+						IPADBG("ipa_lan_coal_temp_pool_sz_factor '%s' is %u", value_store, value);
+						drv_res->ipa_lan_coal_temp_pool_sz_factor = value;
+					} else {
+						IPAERR("Invalid ipa_lan_coal_temp_pool_sz_factor value '%s' (1..%d), using default %d\n",
+							value_store, IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_MAX,
+							IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR);
+					}
+					break;
+				case IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_INI:
+					status = CONVERT_TO_UINT(value_store, value);
+					if (!status && value >= 1 &&
+						value <= IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_MAX) {
+						IPADBG("ipa_lan_cmn_page_pool_sz_factor '%s' is %u", value_store, value);
+						drv_res->ipa_lan_cmn_page_pool_sz_factor = value;
+					} else {
+						IPAERR("Invalid ipa_lan_cmn_page_pool_sz_factor value '%s' (1..%d), ignored\n",
+							value_store, IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_MAX);
+					}
+					break;
+				case IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_INI:
+					status = CONVERT_TO_UINT(value_store, value);
+					if (!status && value >= 1 &&
+						value <= IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_MAX) {
+						IPADBG("ipa_lan_cmn_temp_pool_sz_factor '%s' is %u", value_store, value);
+						drv_res->ipa_lan_cmn_temp_pool_sz_factor = value;
+					} else {
+						IPAERR("Invalid ipa_lan_cmn_temp_pool_sz_factor value '%s' (1..%d), ignored\n",
+							value_store, IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_MAX);
 					}
 					break;
 				}

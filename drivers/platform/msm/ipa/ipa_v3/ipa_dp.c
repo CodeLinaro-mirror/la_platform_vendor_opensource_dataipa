@@ -28,10 +28,24 @@
 #include "ipahal_fltrt.h"
 #include "ipa_stats.h"
 #include <linux/version.h>
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0))
+#include <linux/skbuff_ref.h>
+#endif
 
 #define IPA_GSI_EVENT_RP_SIZE 8
 #define IPA_WAN_NAPI_MAX_FRAMES (NAPI_WEIGHT / IPA_WAN_AGGR_PKT_CNT)
 #define IPA_WAN_PAGE_ORDER 3
+/*
+ * In LAN page mode APPS_LAN_CONS uses order-1 (8 KB) pages. Its 6 KB soft
+ * aggregation limit gives frames of at most 6 KB plus one full packet
+ * (status, L2 header, MTU), which fit the page; a larger frame spans pages
+ * and is handled as a multi-page frame. LAN_COAL keeps order-3 (32 KB)
+ * pages for its 30 KB hard limit, unless the DT property
+ * qcom,ipa-lan-common-page-pool is set: then LAN_CONS shares the LAN_COAL
+ * pool and both pipes use 8 KB pages. LAN_COAL keeps the 30 KB hard limit,
+ * so one coalesced frame spans several 8 KB pages.
+ */
+#define IPA_LAN_CONS_PAGE_ORDER 1
 #define IPA_LAN_AGGR_PKT_CNT 1
 #define IPA_LAN_NAPI_MAX_FRAMES (NAPI_WEIGHT / IPA_LAN_AGGR_PKT_CNT)
 #define IPA_LAST_DESC_CNT 0xFFFF
@@ -48,6 +62,23 @@
 #define IPA_GENERIC_AGGR_BYTE_LIMIT 6
 #define IPA_GENERIC_AGGR_TIME_LIMIT 500 /* 0.5msec */
 #define IPA_GENERIC_AGGR_PKT_LIMIT 0
+
+/*
+ * LAN_COAL_CONS hard aggregation byte limit in KB in LAN page mode. A
+ * frame larger than the RX page spans several pages and is handled
+ * zero-copy. In skb mode the generic 6 KB limit is kept.
+ * APPS_LAN_CONS keeps the generic 6 KB soft limit on its 8 KB pages.
+ */
+#define IPA_LAN_COAL_AGGR_BYTE_LIMIT_PAGE 30
+
+/*
+ * Bytes at the start of a LAN_COAL frame that must be in frag 0 to parse
+ * it in place: IPA status, QMAP, CPSI array and Eth/IP/TCP headers.
+ */
+#define IPA_LAN_COAL_HDR_SPAN 512
+
+/* Stack copy of an IPA packet status that crosses a page boundary. */
+#define IPA_LAN_STATUS_BUF_SZ 64
 
 #define IPA_GSB_AGGR_BYTE_LIMIT 14
 #define IPA_GSB_RX_BUFF_BASE_SZ 16384
@@ -1738,6 +1769,11 @@ int ipa_setup_sys_pipe(struct ipa_sys_connect_params *sys_in, u32 *clnt_hdl)
 	ep->sys->buff_size = sys_in->buff_size;
 	ep->sys->page_order = (sys_in->ext_ioctl_v2) ?
 			get_order(sys_in->buff_size) : IPA_WAN_PAGE_ORDER;
+	if (ipa3_ctx->ipa_lan_skb_page && sys_in->napi_obj &&
+		(sys_in->client == IPA_CLIENT_APPS_LAN_CONS ||
+		(ipa3_ctx->lan_common_page_pool &&
+		sys_in->client == IPA_CLIENT_APPS_LAN_COAL_CONS)))
+		ep->sys->page_order = IPA_LAN_CONS_PAGE_ORDER;
 	ep->skip_ep_cfg = sys_in->skip_ep_cfg;
 	if (ipa3_assign_policy(sys_in, ep->sys)) {
 		IPAERR("failed to sys ctx for client %d\n", sys_in->client);
@@ -1823,7 +1859,9 @@ int ipa_setup_sys_pipe(struct ipa_sys_connect_params *sys_in, u32 *clnt_hdl)
 		} else if (ipa3_ctx->lan_common_page_pool &&
 			sys_in->client == IPA_CLIENT_APPS_LAN_CONS &&
 			lan_coal_ep_id != IPA_EP_NOT_ALLOCATED &&
-			ipa3_ctx->ep[lan_coal_ep_id].valid == 1) {
+			ipa3_ctx->ep[lan_coal_ep_id].valid == 1 &&
+			ipa3_ctx->ep[lan_coal_ep_id].sys->page_order ==
+			ep->sys->page_order) {
 			/* Use pool same as LAN coal pipe when common page pool is used. */
 			ep->sys->common_buff_pool = true;
 			ep->sys->common_sys = ipa3_ctx->ep[lan_coal_ep_id].sys;
@@ -1843,19 +1881,27 @@ int ipa_setup_sys_pipe(struct ipa_sys_connect_params *sys_in, u32 *clnt_hdl)
 				}
 				atomic_set(&ep->sys->page_recycle_repl->pending, 0);
 				/* For common page pool double the pool size. */
-				if ((ipa3_ctx->wan_common_page_pool &&
-					sys_in->client == IPA_CLIENT_APPS_WAN_COAL_CONS) ||
-					(ipa3_ctx->lan_common_page_pool &&
-					sys_in->client == IPA_CLIENT_APPS_LAN_COAL_CONS))
+				if (ipa3_ctx->wan_common_page_pool &&
+					sys_in->client == IPA_CLIENT_APPS_WAN_COAL_CONS)
 					ep->sys->page_recycle_repl->capacity =
 							(ep->sys->rx_pool_sz + 1) *
 							ipa3_ctx->ipa_gen_rx_cmn_page_pool_sz_factor;
+				else if (ipa3_ctx->lan_common_page_pool &&
+					sys_in->client == IPA_CLIENT_APPS_LAN_COAL_CONS)
+					ep->sys->page_recycle_repl->capacity =
+							(ep->sys->rx_pool_sz + 1) *
+							ipa3_ctx->ipa_lan_cmn_page_pool_sz_factor;
 				else if (ipa3_ctx->ipa_config_is_rdkb &&
 					ipa3_ctx->wan_common_page_pool &&
 					sys_in->client == IPA_CLIENT_APPS_WAN_CONS)
 					ep->sys->page_recycle_repl->capacity =
 						(ep->sys->rx_pool_sz + 1) *
 						ipa3_ctx->ipa_gen_rx_cmn_page_pool_sz_factor;
+				else if (sys_in->client ==
+					IPA_CLIENT_APPS_LAN_COAL_CONS)
+					ep->sys->page_recycle_repl->capacity =
+						(ep->sys->rx_pool_sz + 1) *
+						ipa3_ctx->ipa_lan_coal_page_pool_sz_factor;
 				else
 					ep->sys->page_recycle_repl->capacity =
 							(ep->sys->rx_pool_sz + 1) *
@@ -1881,16 +1927,21 @@ int ipa_setup_sys_pipe(struct ipa_sys_connect_params *sys_in, u32 *clnt_hdl)
 				goto fail_page_recycle_repl;
 			}
 			/* For common page pool triple the pool size. */
-			if ((ipa3_ctx->wan_common_page_pool &&
-				sys_in->client == IPA_CLIENT_APPS_WAN_COAL_CONS) ||
-				(ipa3_ctx->lan_common_page_pool &&
-				sys_in->client == IPA_CLIENT_APPS_LAN_COAL_CONS))
+			if (ipa3_ctx->wan_common_page_pool &&
+				sys_in->client == IPA_CLIENT_APPS_WAN_COAL_CONS)
 				ep->sys->repl->capacity = (ep->sys->rx_pool_sz + 1) *
 				ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor;
+			else if (ipa3_ctx->lan_common_page_pool &&
+				sys_in->client == IPA_CLIENT_APPS_LAN_COAL_CONS)
+				ep->sys->repl->capacity = (ep->sys->rx_pool_sz + 1) *
+				ipa3_ctx->ipa_lan_cmn_temp_pool_sz_factor;
 			else if (ipa3_ctx->ipa_config_is_rdkb && sys_in->client ==
 					IPA_CLIENT_APPS_WAN_CONS)
 					ep->sys->repl->capacity = (ep->sys->rx_pool_sz + 1) *
 					ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor;
+			else if (sys_in->client == IPA_CLIENT_APPS_LAN_COAL_CONS)
+				ep->sys->repl->capacity = (ep->sys->rx_pool_sz + 1) *
+					ipa3_ctx->ipa_lan_coal_temp_pool_sz_factor;
 			else
 				ep->sys->repl->capacity = (ep->sys->rx_pool_sz + 1);
 			IPADBG("Repl capacity for client:%d, value:%d\n",
@@ -3032,6 +3083,7 @@ static struct ipa3_rx_pkt_wrapper *ipa3_alloc_rx_pkt_page(
 	gfp_t flag, bool is_tmp_alloc, struct ipa3_sys_context *sys)
 {
 	struct ipa3_rx_pkt_wrapper *rx_pkt;
+	bool try_lower;
 
 	flag |= __GFP_NOMEMALLOC;
 	rx_pkt = kmem_cache_zalloc(ipa3_ctx->rx_pkt_wrapper_cache,
@@ -3044,9 +3096,9 @@ static struct ipa3_rx_pkt_wrapper *ipa3_alloc_rx_pkt_page(
 	if (is_tmp_alloc)
 		flag |= __GFP_RETRY_MAYFAIL | __GFP_NOWARN;
 	/* Try a lower order page for order 3 pages in case allocation fails. */
+	try_lower = is_tmp_alloc && rx_pkt->page_data.page_order == 3;
 	rx_pkt->page_data.page = ipa3_alloc_page(flag,
-				&rx_pkt->page_data.page_order,
-				(is_tmp_alloc && rx_pkt->page_data.page_order == 3));
+				&rx_pkt->page_data.page_order, try_lower);
 
 	if (unlikely(!rx_pkt->page_data.page))
 		goto fail_page_alloc;
@@ -4235,7 +4287,7 @@ int xmit_ipsec_frag_ul(struct sk_buff *skb)
  * Mirrors the rmnet_map_data_ptr() pattern from the datarmnet driver.
  * Page-recycling delivers LAN RX SKBs whose entire payload sits in frag 0
  * (alloc_skb(0) + skb_add_rx_frag), leaving the linear area empty.
- * After each pskb_pull() the frag offset is adjusted, so skb_frag_address()
+ * After each ipa3_lan_rx_pull() the frag offset is adjusted, so skb_frag_address()
  * always reflects the current parse position in the page.
  * For ordinary linear SKBs (non-page-recycling path) skb->data is returned.
  */
@@ -4244,6 +4296,56 @@ static inline unsigned char *ipa3_lan_rx_data_ptr(struct sk_buff *skb)
 	if (skb_is_nonlinear(skb) && skb->len == skb->data_len)
 		return skb_frag_address(skb_shinfo(skb)->frags);
 	return skb->data;
+}
+
+/* Bytes contiguous at ipa3_lan_rx_data_ptr(); bounds raw-buffer dumps. */
+static inline u32 ipa3_lan_rx_contig_len(struct sk_buff *skb)
+{
+	if (skb_is_nonlinear(skb) && skb->len == skb->data_len)
+		return skb_frag_size(&skb_shinfo(skb)->frags[0]);
+	return skb_headlen(skb);
+}
+
+/*
+ * ipa3_lan_rx_pull - consume @len bytes from the front of a LAN RX SKB.
+ *
+ * Page-recycled LAN SKBs keep all data in frags[0] with an empty linear
+ * area.  pskb_pull() on such an SKB goes through __pskb_pull_tail(), which
+ * expands the linear head and copies every pulled byte out of the page
+ * (a whole 30 KB coal frame per page on LAN_COAL).  For a page-only SKB
+ * just advance the frag offset instead; the result seen by
+ * ipa3_lan_rx_data_ptr() is identical, without the copy.  When a frame
+ * spans several pages (nr_frags > 1), frags used up by the pull are
+ * released and dropped from the frag array, so frag 0 always holds the
+ * next unread byte.
+ */
+static inline void ipa3_lan_rx_pull(struct sk_buff *skb, unsigned int len)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	skb_frag_t *frag = &shinfo->frags[0];
+
+	if (skb_headlen(skb) || !shinfo->nr_frags ||
+	    skb_has_frag_list(skb) || len > skb->len) {
+		pskb_pull(skb, len);
+		return;
+	}
+
+	while (shinfo->nr_frags > 1 && len >= skb_frag_size(frag)) {
+		u32 fsz = skb_frag_size(frag);
+
+		skb_frag_unref(skb, 0);
+		shinfo->nr_frags--;
+		memmove(&shinfo->frags[0], &shinfo->frags[1],
+			shinfo->nr_frags * sizeof(skb_frag_t));
+		skb->len      -= fsz;
+		skb->data_len -= fsz;
+		len           -= fsz;
+	}
+
+	skb_frag_off_add(frag, len);
+	skb_frag_size_sub(frag, len);
+	skb->len      -= len;
+	skb->data_len -= len;
 }
 
 static struct sk_buff *ipa3_skb_copy_for_client(struct sk_buff *skb, int len)
@@ -4277,8 +4379,53 @@ static struct sk_buff *ipa3_skb_copy_for_client(struct sk_buff *skb, int len)
 }
 
 /*
+ * ipa3_skb_append_frag_range - append bytes [@off, @off + @len) of the
+ * page-only SKB @src to @dst as page frags (zero-copy).
+ *
+ * @off is relative to the current start of @src frag 0.  A range that
+ * crosses a page boundary of a multi-page frame is split per page.
+ * Contiguous ranges in the same page are merged by skb_append_pagefrags().
+ * Updates @dst len/data_len; the caller accounts truesize.
+ */
+static int ipa3_skb_append_frag_range(struct sk_buff *dst,
+				      struct sk_buff *src, u32 off, u32 len)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(src);
+	u32 k;
+	int ret;
+
+	for (k = 0; k < shinfo->nr_frags && len; k++) {
+		skb_frag_t *frag = &shinfo->frags[k];
+		u32 fsz = skb_frag_size(frag);
+		u32 n;
+
+		if (off >= fsz) {
+			off -= fsz;
+			continue;
+		}
+		n = min(len, fsz - off);
+#if (KERNEL_VERSION(6, 5, 0) > LINUX_VERSION_CODE)
+		ret = skb_append_pagefrags(dst, skb_frag_page(frag),
+					   skb_frag_off(frag) + off, n);
+#else
+		ret = skb_append_pagefrags(dst, skb_frag_page(frag),
+					   skb_frag_off(frag) + off, n,
+					   MAX_SKB_FRAGS);
+#endif
+		if (unlikely(ret))
+			return ret;
+		dst->data_len += n;
+		dst->len      += n;
+		len -= n;
+		off = 0;
+	}
+
+	return len ? -EINVAL : 0;
+}
+
+/*
  * ipa3_skb_frag_for_client - create a paged sub-SKB referencing the same
- * page as the source SKB (zero-copy).
+ * page(s) as the source SKB (zero-copy).
  *
  * Used for LAN_COAL_CONS in page-recycling mode.  The new SKB gets its own
  * page reference via skb_append_pagefrags (which calls get_page internally),
@@ -4290,27 +4437,17 @@ static struct sk_buff *ipa3_skb_copy_for_client(struct sk_buff *skb, int len)
  */
 static struct sk_buff *ipa3_skb_frag_for_client(struct sk_buff *skb, int len)
 {
-	skb_frag_t *frag0 = &skb_shinfo(skb)->frags[0];
-	struct page *page  = skb_frag_page(frag0);
-	u32          off   = skb_frag_off(frag0);
 	struct sk_buff *skb2;
 
 	skb2 = alloc_skb(0, GFP_ATOMIC);
 	if (unlikely(!skb2))
 		return NULL;
 
-#if (KERNEL_VERSION(6, 5, 0) > LINUX_VERSION_CODE)
-	if (unlikely(skb_append_pagefrags(skb2, page, off, len))) {
-#else
-	if (unlikely(skb_append_pagefrags(skb2, page, off, len,
-					  MAX_SKB_FRAGS))) {
-#endif
+	if (unlikely(ipa3_skb_append_frag_range(skb2, skb, 0, len))) {
 		kfree_skb(skb2);
 		return NULL;
 	}
 
-	skb2->data_len  = len;
-	skb2->len       = len;
 	skb2->truesize += len;
 	return skb2;
 }
@@ -4332,8 +4469,10 @@ static int ipa3_lan_rx_pyld_hdlr(struct sk_buff *skb,
 	unsigned long ptr;
 	enum ipa_client_type clnt;
 	int rc_client;
+	bool handed_off = false;
 
-	IPA_DUMP_BUFF(ipa3_lan_rx_data_ptr(skb), 0, skb->len);
+	IPA_DUMP_BUFF(ipa3_lan_rx_data_ptr(skb), 0,
+		ipa3_lan_rx_contig_len(skb));
 
 	if (skb->len == 0) {
 		IPAERR("ZLT packet arrived to AP\n");
@@ -4384,7 +4523,7 @@ static int ipa3_lan_rx_pyld_hdlr(struct sk_buff *skb,
 				}
 				dev_kfree_skb_any(sys->prev_skb);
 			}
-			pskb_pull(skb, sys->len_rem);
+			ipa3_lan_rx_pull(skb, sys->len_rem);
 			sys->prev_skb = NULL;
 			sys->len_rem = 0;
 			sys->len_pad = 0;
@@ -4428,7 +4567,25 @@ begin:
 			goto out;
 		}
 
-		ipahal_pkt_status_parse(ipa3_lan_rx_data_ptr(skb), &status);
+		/*
+		 * In a frame that spans several pages the status can cross
+		 * the end of frag 0; parse a copy so the parser never reads
+		 * past the page.
+		 */
+		if (unlikely(ipa3_lan_rx_contig_len(skb) < pkt_status_sz)) {
+			u64 sbuf[IPA_LAN_STATUS_BUF_SZ / sizeof(u64)];
+
+			if (unlikely(pkt_status_sz > sizeof(sbuf) ||
+				     skb_copy_bits(skb, 0, sbuf, pkt_status_sz))) {
+				IPAERR_RL("status copy failed len %u\n",
+					skb->len);
+				goto out;
+			}
+			ipahal_pkt_status_parse(sbuf, &status);
+		} else {
+			ipahal_pkt_status_parse(ipa3_lan_rx_data_ptr(skb),
+				&status);
+		}
 		IPADBG_LOW("STATUS opcode=%d src=%d dst=%d len=%d\n",
 				status.status_opcode, status.endp_src_idx,
 				status.endp_dest_idx, status.pkt_len);
@@ -4453,12 +4610,12 @@ begin:
 			IPAERR_RL("STATUS opcode=%d src=%d dst=%d src ip=%x\n",
 				status.status_opcode, status.endp_src_idx,
 				status.endp_dest_idx, status.src_ip_addr);
-			pskb_pull(skb, pkt_status_sz);
+			ipa3_lan_rx_pull(skb, pkt_status_sz);
 			continue;
 		default:
 			IPAERR_RL("unsupported opcode(%d)\n",
 				status.status_opcode);
-			pskb_pull(skb, pkt_status_sz);
+			ipa3_lan_rx_pull(skb, pkt_status_sz);
 			continue;
 		}
 
@@ -4483,13 +4640,16 @@ begin:
 
 			IPADBG_LOW("TAG packet arrived\n");
 			if (status.tag_info == IPA_COOKIE) {
-				pskb_pull(skb, pkt_status_sz);
+				ipa3_lan_rx_pull(skb, pkt_status_sz);
 				if (skb->len < sizeof(comp)) {
 					IPAERR("TAG arrived without packet\n");
 					goto out;
 				}
-				memcpy(&comp, ipa3_lan_rx_data_ptr(skb), sizeof(comp));
-				pskb_pull(skb, sizeof(comp));
+				if (skb_copy_bits(skb, 0, &comp, sizeof(comp))) {
+					IPAERR("TAG copy failed\n");
+					goto out;
+				}
+				ipa3_lan_rx_pull(skb, sizeof(comp));
 				complete(&comp->comp);
 				if (atomic_dec_return(&comp->cnt) == 0)
 					kfree(comp);
@@ -4502,7 +4662,7 @@ begin:
 		}
 		if (status.pkt_len == 0) {
 			IPADBG_LOW("Skip aggr close status\n");
-			pskb_pull(skb, pkt_status_sz);
+			ipa3_lan_rx_pull(skb, pkt_status_sz);
 			IPA_STATS_INC_CNT(ipa3_ctx->stats.aggr_close);
 			IPA_STATS_DEC_CNT(ipa3_ctx->stats.rx_excp_pkts
 				[rc_client][IPAHAL_PKT_STATUS_EXCEPTION_NONE]);
@@ -4564,11 +4724,25 @@ begin:
 			 */
 			if (sys->repl_hdlr == ipa3_replenish_rx_page_recycle &&
 			    sys->ep->client == IPA_CLIENT_APPS_LAN_COAL_CONS &&
-			    skb->len == skb->data_len)
-				skb2 = ipa3_skb_frag_for_client(skb,
-					min(status.pkt_len + pkt_status_sz,
-					    skb->len));
-			else
+			    skb->len == skb->data_len) {
+				/*
+				 * When this coal frame is the only data left
+				 * in the page SKB (the common case: one frame
+				 * per page), hand the page SKB itself to the
+				 * client instead of building a sub-SKB.  It
+				 * must not be touched here afterwards.
+				 */
+				if (skb->len == len + pkt_status_sz &&
+				    len == status.pkt_len &&
+				    !skb_has_frag_list(skb)) {
+					skb2 = skb;
+					handed_off = true;
+				} else {
+					skb2 = ipa3_skb_frag_for_client(skb,
+						min(status.pkt_len +
+						    pkt_status_sz, skb->len));
+				}
+			} else
 				skb2 = ipa3_skb_copy_for_client(skb,
 					min(status.pkt_len + pkt_status_sz,
 					    skb->len));
@@ -4580,7 +4754,7 @@ begin:
 					sys->len_rem = len - skb->len +
 						pkt_status_sz;
 					sys->len_pad = pad_len_byte;
-					pskb_pull(skb, skb->len);
+					ipa3_lan_rx_pull(skb, skb->len);
 				} else {
 					skb_trim(skb2, status.pkt_len +
 							pkt_status_sz);
@@ -4589,7 +4763,9 @@ begin:
 					if (sys->drop_packet) {
 						dev_kfree_skb_any(skb2);
 					} else if (status.pkt_len >
-						   IPA_GENERIC_AGGR_BYTE_LIMIT *
+						   max_t(u32,
+							IPA_GENERIC_AGGR_BYTE_LIMIT,
+							sys->ep->cfg.aggr.aggr_byte_limit) *
 						   1024) {
 						IPAERR("packet size invalid\n");
 						IPAERR("STATUS opcode=%d\n",
@@ -4622,7 +4798,9 @@ begin:
 							IPA_RECEIVE,
 							(unsigned long)(skb2));
 					}
-					pskb_pull(skb, len + pkt_status_sz);
+					if (!handed_off)
+						ipa3_lan_rx_pull(skb,
+							len + pkt_status_sz);
 				}
 			} else {
 				IPAERR("fail to alloc skb\n");
@@ -4631,9 +4809,9 @@ begin:
 					sys->len_rem = len - skb->len +
 						pkt_status_sz;
 					sys->len_pad = pad_len_byte;
-					pskb_pull(skb, skb->len);
+					ipa3_lan_rx_pull(skb, skb->len);
 				} else {
-					pskb_pull(skb, len + pkt_status_sz);
+					ipa3_lan_rx_pull(skb, len + pkt_status_sz);
 				}
 			}
 			/* TX comp */
@@ -4673,20 +4851,24 @@ begin:
 			ipa3_wq_write_done_status(status.endp_src_idx, tx_pkt);
 			IPADBG_LOW("tx comp exp for %d\n",
 				status.endp_src_idx);
-			pskb_pull(skb, pkt_status_sz);
+			ipa3_lan_rx_pull(skb, pkt_status_sz);
 			IPA_STATS_INC_CNT(ipa3_ctx->stats.stat_compl);
 			IPA_STATS_DEC_CNT(ipa3_ctx->stats.rx_excp_pkts
 				[rc_client][IPAHAL_PKT_STATUS_EXCEPTION_NONE]);
 		}
 		tx_pkt = NULL;
+
+		/* The page SKB now belongs to the client (or was freed) */
+		if (handed_off)
+			return 0;
 	}
 
 out:
 	/*
 	 * For page-recycling, the incoming skb was allocated by
-	 * handle_page_completion() via alloc_skb(0).  pskb_pull() has
-	 * already decremented the frag page ref as data was consumed; any
-	 * remaining frag ref is released properly by dev_kfree_skb_any().
+	 * handle_page_completion() via alloc_skb(0).  ipa3_lan_rx_pull()
+	 * only advances the frag; the frag page ref is released by
+	 * dev_kfree_skb_any().
 	 * ipa3_skb_recycle() must NOT be used here: it memsets shinfo
 	 * without calling put_page(), which would leak the page ref.
 	 * For the SKB-backed path ipa3_skb_recycle() remains correct.
@@ -5070,6 +5252,8 @@ static void ipa3_wdi_extact_ast_info(struct sk_buff *skb, u32 metadata,
 static void ipa3_lan_rx_process_metadata(struct ipa3_ep_context *ep,
 		struct sk_buff *skb, u32 metadata, u8 ucp)
 {
+	int wdi_ver = ipa_get_wdi_version();
+
 	if (ep->ast_update) {
 		struct ipa_ast_info_type ast_info;
 		void (*ast_notify)(void *client_priv, unsigned long data);
@@ -5095,7 +5279,7 @@ static void ipa3_lan_rx_process_metadata(struct ipa3_ep_context *ep,
 		IPADBG_LOW("ast update meta_data: 0x%x cb: 0x%x for client 0x%x\n",
 				metadata, *(u32 *)skb->cb, ep->client);
 		IPADBG_LOW("ast update ucp: %d for client 0x%x\n", *(u8 *)(skb->cb + 4), ep->client);
-	} else if (ipa_get_wdi_version() == IPA_WDI_4) {
+	} else if (wdi_ver == IPA_WDI_4) {
 		/* Metadata Info
 		 *  -----------------------------------------------------
 		 *  |   30 - 31 bits | 29 bit  |24-28 bits |16 -23 bits|
@@ -5123,7 +5307,7 @@ static void ipa3_lan_rx_process_metadata(struct ipa3_ep_context *ep,
 
 		IPADBG_LOW("ta peer id %d\n", *(u16 *)(skb->cb + 5));
 
-	} else if (ipa_get_wdi_version() == IPA_WDI_6) {
+	} else if (wdi_ver == IPA_WDI_6) {
 		/* IPA WDI6TRESTLES Rx metadata
 		 * +-------------+--------------------------------+-------+
 		 * | 32-bit word | Field                          | Bits  |
@@ -5314,6 +5498,12 @@ static int _skip_ipv6_exthdr(
 typedef struct ipa_pkt_data_s {
 	void* pkt;
 	u32   pkt_len;
+	/*
+	 * Payload offset from the start of the frame (the Ethernet header,
+	 * after the status/QMAP/NLO headers are pulled).  Used for
+	 * page-backed coal frames, where payloads can lie in later pages.
+	 */
+	u32   off;
 } ipa_pkt_data_t;
 
 /*
@@ -5421,6 +5611,57 @@ _calc_partial_csum(
 }
 
 /*
+ * Attach the coal payloads to @head_skb as frags of the page-only coal
+ * frame @coal_skb.
+ *
+ * Payloads of one NLO are laid out back to back in the frame, so each
+ * contiguous run is appended in one go (one get_page() / frag slot per
+ * run and page instead of one per packet).  Runs are located by the
+ * frame-relative offset (pkts[].off) recorded by the parser, not by
+ * payload pointers: the pages of a multi-page frame are not virtually
+ * contiguous.  A run that crosses into the next page is split there.
+ * The page refs taken here keep the pages live until the stack frees
+ * head_skb.
+ */
+static int
+_append_coal_payload(
+	struct sk_buff *head_skb,
+	struct sk_buff *coal_skb,
+	ipa_pkt_data_t *pkts,
+	u32             num_pkts)
+{
+	u32  run_off;
+	u32  run_len;
+	u32  i;
+	int  ret;
+
+	if (!num_pkts)
+		return 0;
+
+	run_off = pkts[0].off;
+	run_len = pkts[0].pkt_len;
+
+	for (i = 1; i <= num_pkts; i++) {
+		if (i < num_pkts && pkts[i].off == run_off + run_len) {
+			run_len += pkts[i].pkt_len;
+			continue;
+		}
+
+		ret = ipa3_skb_append_frag_range(head_skb, coal_skb,
+						 run_off, run_len);
+		if (unlikely(ret))
+			return ret;
+
+		if (i < num_pkts) {
+			run_off = pkts[i].off;
+			run_len = pkts[i].pkt_len;
+		}
+	}
+
+	return 0;
+}
+
+/*
  * The following function takes the constituent parts of an Ethernet
  * and IP packet and creates an skb from them...
  */
@@ -5436,7 +5677,7 @@ _prep_and_send_skb(
 	u32                     aggr_payload_size,
 	u8                      pkt_id,
 	bool                    recalc_cksum,
-	struct page*            coal_page )
+	struct sk_buff*         coal_skb )
 {
 	struct ethhdr* eth_hdr;
 	u32            eth_hdr_size;
@@ -5498,7 +5739,7 @@ _prep_and_send_skb(
 			 */
 			head_skb = alloc_skb(
 				NET_SKB_PAD +
-				(coal_page ? aggr_hdr_len
+				(coal_skb ? aggr_hdr_len
 					   : aggr_hdr_len + aggr_payload_size),
 				GFP_ATOMIC);
 
@@ -5584,34 +5825,23 @@ _prep_and_send_skb(
 			skb_reset_transport_header(head_skb);
 
 			/*
-			 * Append each sub-packet payload.  When the coal SKB is
-			 * page-backed (coal_page != NULL), reference the same page
-			 * frag instead of copying — zero-copy delivery.  The page
-			 * ref count is incremented by skb_append_pagefrags so that
-			 * the page stays live until every sub-SKB is freed by the
-			 * stack.  For linear coal SKBs the existing memcpy path is
-			 * used unchanged.
+			 * Append the sub-packet payloads.  When the coal SKB is
+			 * page-backed (coal_skb != NULL), reference the same page
+			 * frag instead of copying — zero-copy delivery.  For linear
+			 * coal SKBs the existing memcpy path is used unchanged.
 			 */
-			for ( i = 0; i < num_pkts; i++ ) {
-				if (coal_page) {
-					u32 poff = (u8*)pkts[i].pkt -
-						   (u8*)page_address(coal_page);
-#if (KERNEL_VERSION(6, 5, 0) > LINUX_VERSION_CODE)
-					skb_append_pagefrags(head_skb, coal_page,
-							     poff,
-							     pkts[i].pkt_len);
-#else
-					skb_append_pagefrags(head_skb, coal_page,
-							     poff,
-							     pkts[i].pkt_len,
-							     MAX_SKB_FRAGS);
-#endif
-					head_skb->data_len += pkts[i].pkt_len;
-					head_skb->len      += pkts[i].pkt_len;
-				} else {
+			if (coal_skb) {
+				if (unlikely(_append_coal_payload(head_skb,
+						coal_skb, pkts, num_pkts))) {
+					IPAERR_RL("coal payload append failure\n");
+					dev_kfree_skb_any(head_skb);
+					ipa3_ctx->stats.coal.coal_reconstructed--;
+					return -1;
+				}
+			} else {
+				for ( i = 0; i < num_pkts; i++ )
 					skb_put_data(head_skb, pkts[i].pkt,
 						     pkts[i].pkt_len);
-				}
 			}
 		}
 
@@ -5711,6 +5941,7 @@ void ipa3_lan_coal_rx_cb(
 
 	ipa_pkt_data_t    in_pkts[MAX_COAL_PACKETS];
 	u32               in_pkts_sub;
+	u32               pkt_off;
 
 	u8                tot_pkts;
 
@@ -5722,18 +5953,35 @@ void ipa3_lan_coal_rx_cb(
 
 	/*
 	 * data_ptr abstracts paged vs linear access, mirroring
-	 * rmnet_map_data_ptr().  coal_page is the backing page when rx_skb
-	 * is page-recycled; it is passed to _prep_and_send_skb() so each
-	 * NLO sub-SKB can reference the same page (zero-copy payload).
+	 * rmnet_map_data_ptr().  coal_skb is rx_skb when it is page-recycled
+	 * (one or more pages, linear area empty); it is passed to
+	 * _prep_and_send_skb() so each NLO sub-SKB can reference the same
+	 * pages (zero-copy payload).
+	 *
+	 * The headers are parsed in place from frag 0.  If a multi-page
+	 * frame has less than IPA_LAN_COAL_HDR_SPAN bytes in frag 0, the
+	 * headers could cross into the next page, so linearize it instead.
 	 */
 	u8               *data_ptr;
-	struct page      *coal_page = NULL;
+	struct sk_buff   *coal_skb = NULL;
 
+	if (skb_is_nonlinear(rx_skb) && rx_skb->len == rx_skb->data_len) {
+		struct skb_shared_info *shinfo = skb_shinfo(rx_skb);
+
+		if (shinfo->nr_frags > 1 &&
+		    skb_frag_size(&shinfo->frags[0]) <
+		    min_t(u32, rx_skb->len, IPA_LAN_COAL_HDR_SPAN)) {
+			if (unlikely(skb_linearize(rx_skb))) {
+				IPAERR_RL("coal frame linearize failure\n");
+				goto process_done;
+			}
+		} else {
+			coal_skb = rx_skb;
+		}
+	}
 	data_ptr = ipa3_lan_rx_data_ptr(rx_skb);
-	if (skb_is_nonlinear(rx_skb) && rx_skb->len == rx_skb->data_len)
-		coal_page = skb_frag_page(&skb_shinfo(rx_skb)->frags[0]);
 
-	IPA_DUMP_BUFF(data_ptr, 0, rx_skb->len);
+	IPA_DUMP_BUFF(data_ptr, 0, ipa3_lan_rx_contig_len(rx_skb));
 
 	ipa3_ctx->stats.coal.coal_rx++;
 
@@ -5938,10 +6186,10 @@ void ipa3_lan_coal_rx_cb(
 	/*
 	 * Advance past the IPA status, QMAP, and NLO-header section so
 	 * that rx_skb->data / skb->len reflect the Eth+IP+payload span.
-	 * pskb_pull() is used instead of skb_pull() so that frag offsets
-	 * are updated correctly for page-recycled SKBs.
+	 * ipa3_lan_rx_pull() is used instead of skb_pull() so that frag
+	 * offsets are updated (without a copy) for page-recycled SKBs.
 	 */
-	pskb_pull(
+	ipa3_lan_rx_pull(
 		rx_skb,
 		pkt_status_sz +
 		sizeof(union qmap_hdr_u) +
@@ -5967,25 +6215,26 @@ void ipa3_lan_coal_rx_cb(
 	/*
 	 * Fast path: single NLO, valid checksum, GRO allowed.
 	 *
-	 * For LINEAR rx_skb (coal_page == NULL): skb->data already points
+	 * For LINEAR rx_skb (coal_skb == NULL): skb->data already points
 	 * to the Eth header after pskb_pull(), so we can hand the SKB to
 	 * the stack directly (coal_left_as_is).
 	 *
-	 * For PAGED rx_skb (coal_page != NULL): after pskb_pull() skb->data
+	 * For PAGED rx_skb (coal_skb != NULL): after pskb_pull() skb->data
 	 * sits in the empty post-pull linear area — the network stack cannot
 	 * find the IP header.  datarmnet handles this via
 	 * rmnet_map_move_headers() which pulls the IP+transport headers into
 	 * the linear area.  For IPA LAN we take the simpler approach of
-	 * falling through to the slow path (coal_page != NULL branch below),
+	 * falling through to the slow path (coal_skb != NULL branch below),
 	 * which allocates a new head_skb with linear headers + paged payload.
 	 * The header copy is ~54 bytes; the payload remains zero-copy.
 	 */
-	if ( gro && qmap_hdr.num_nlos == 1 && qmap_hdr.chksum_valid && tot_pkts == 1 && !coal_page) {
+	if ( gro && qmap_hdr.num_nlos == 1 && qmap_hdr.chksum_valid && tot_pkts == 1 && !coal_skb) {
 
 		cpsi = cpsi_orig;
 
 		in_pkts[0].pkt     = (u8*)pkt_data + hdr_data.aggr_hdr_len;
 		in_pkts[0].pkt_len = cpsi->pkt_len - (ip_hdr_size + proto_hdr_size);
+		in_pkts[0].off     = hdr_data.aggr_hdr_len;
 
 		in_pkts_sub = 1;
 
@@ -6000,7 +6249,7 @@ void ipa3_lan_coal_rx_cb(
 			aggr_payload_size,
 			tot_pkts,
 			false || aggr_payload_size > in_pkts[0].pkt_len,
-			coal_page);
+			coal_skb);
 
 		return;
 	}
@@ -6009,6 +6258,7 @@ void ipa3_lan_coal_rx_cb(
 	 * Time to process packet payloads...
 	 */
 	pkt_data = (u8*) proto_hdr + proto_hdr_size;
+	pkt_off  = hdr_data.aggr_hdr_len;
 
 	for ( i = tot_pkts = 0, cpsi = cpsi_orig;
 		  i < qmap_hdr.num_nlos;
@@ -6046,7 +6296,7 @@ void ipa3_lan_coal_rx_cb(
 						tot_pkts,
 						!cksum_is_zero || aggr_payload_size >
 							in_pkts[0].pkt_len,
-						coal_page);
+						coal_skb);
 
 					in_pkts_sub = aggr_payload_size = 0;
 				}
@@ -6056,9 +6306,11 @@ void ipa3_lan_coal_rx_cb(
 				 */
 				in_pkts[in_pkts_sub].pkt     = pkt_data;
 				in_pkts[in_pkts_sub].pkt_len = pkt_len;
+				in_pkts[in_pkts_sub].off     = pkt_off;
 
 				aggr_payload_size += in_pkts[in_pkts_sub].pkt_len;
 				pkt_data          += in_pkts[in_pkts_sub].pkt_len;
+				pkt_off           += in_pkts[in_pkts_sub].pkt_len;
 
 				in_pkts_sub++;
 
@@ -6074,7 +6326,7 @@ void ipa3_lan_coal_rx_cb(
 						in_pkts[0].pkt_len)
 						: (!cksum_is_zero || aggr_payload_size >
 						in_pkts[0].pkt_len),
-					coal_page);
+					coal_skb);
 
 				in_pkts_sub = aggr_payload_size = 0;
 
@@ -6083,9 +6335,11 @@ void ipa3_lan_coal_rx_cb(
 
 			in_pkts[in_pkts_sub].pkt     = pkt_data;
 			in_pkts[in_pkts_sub].pkt_len = pkt_len;
+			in_pkts[in_pkts_sub].off     = pkt_off;
 
 			aggr_payload_size += in_pkts[in_pkts_sub].pkt_len;
 			pkt_data          += in_pkts[in_pkts_sub].pkt_len;
+			pkt_off           += in_pkts[in_pkts_sub].pkt_len;
 
 			in_pkts_sub++;
 		}
@@ -6101,7 +6355,7 @@ void ipa3_lan_coal_rx_cb(
 				aggr_payload_size,
 				tot_pkts,
 				!cksum_is_zero || aggr_payload_size > in_pkts[0].pkt_len,
-				coal_page);
+				coal_skb);
 		}
 	}
 
@@ -6415,24 +6669,27 @@ static void ipa3_wq_rx_common(
  * 4. LAN pyld_hdlr parsing (ipa3_lan_rx_pyld_hdlr):
  *    ipa3_lan_rx_data_ptr(skb) returns skb_frag_address(frags[0]) for
  *    nonlinear SKBs.  ipahal_pkt_status_parse() reads the IPA status.
- *    pskb_pull() advances the frag offset as headers are consumed.
- *    For LAN_COAL_CONS packets: ipa3_skb_frag_for_client() creates a
- *    sub-SKB referencing the same page (zero-copy) and delivers it via
- *    ep->client_notify -> ipa3_lan_coal_rx_cb().
+ *    ipa3_lan_rx_pull() advances the frag offset as headers are consumed.
+ *    For LAN_COAL_CONS packets the page SKB itself is delivered via
+ *    ep->client_notify -> ipa3_lan_coal_rx_cb() when the coal frame is
+ *    the last data in the page; otherwise ipa3_skb_frag_for_client()
+ *    creates a sub-SKB referencing the same page (zero-copy).
  *
  * 5. Coal de-coalescing (ipa3_lan_coal_rx_cb):
  *    data_ptr = ipa3_lan_rx_data_ptr(rx_skb) -> skb_frag_address()
  *    Parses IPA status, QMAP header, CPSI array, Eth/IP/proto headers
  *    entirely from the page via pointer arithmetic on data_ptr.
- *    coal_page = skb_frag_page(&skb_shinfo(rx_skb)->frags[0]) is passed
- *    to _prep_and_send_skb() for zero-copy payload delivery.
- *    pskb_pull() adjusts frag offset past headers.
+ *    coal_skb = rx_skb (page-only, one or more pages) is passed to
+ *    _prep_and_send_skb() for zero-copy payload delivery.
+ *    ipa3_lan_rx_pull() adjusts frag offset past headers.
  *
  * 6. Per-flow SKB delivery (_prep_and_send_skb):
  *    Allocates head_skb with linear space for headers only (aggr_hdr_len).
  *    Copies Eth + IP + TCP/UDP headers into linear area (skb_put_data).
- *    Appends payload as page frag via skb_append_pagefrags() referencing
- *    coal_page at the correct offset.  get_page() keeps page alive.
+ *    Appends each contiguous payload run as one page frag via
+ *    skb_append_pagefrags() referencing the coal frame pages (split at
+ *    page boundaries for multi-page frames).  get_page() keeps the
+ *    pages alive.
  *    Sets GSO info (gso_segs, gso_size, gso_type).
  *    Delivers to stack via ep->client_notify().
  *
@@ -6808,8 +7065,22 @@ static int ipa3_assign_policy(struct ipa_sys_connect_params *in,
 				in->ipa_ep_cfg.aggr.aggr_time_limit =
 					IPA_GENERIC_AGGR_TIME_LIMIT;
 				if (in->client == IPA_CLIENT_APPS_LAN_COAL_CONS) {
+					u32 kb = IPA_GENERIC_AGGR_BYTE_LIMIT;
+
+					/*
+					 * Hard limit: 30 KB in page mode. If
+					 * the RX page is smaller (e.g. 8 KB
+					 * with lan_common_page_pool), a frame
+					 * spans several pages zero-copy.
+					 */
+					if (ipa3_ctx->ipa_lan_skb_page &&
+						in->napi_obj)
+						kb = IPA_LAN_COAL_AGGR_BYTE_LIMIT_PAGE;
+
+					in->ipa_ep_cfg.aggr.aggr_byte_limit = kb;
 					in->ipa_ep_cfg.aggr.aggr_coal_l2 = true;
 					in->ipa_ep_cfg.aggr.aggr_hard_byte_limit_en = 1;
+					IPADBG("LAN_COAL hard aggr byte limit %u KB\n", kb);
 				}
 			} else if (IPA_CLIENT_IS_WAN_CONS(in->client) ||
 				in->client == IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS) {

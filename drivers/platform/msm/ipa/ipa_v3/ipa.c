@@ -13143,6 +13143,7 @@ static int ipa3_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->wan_rx_ring_size = resource_p->wan_rx_ring_size;
 	ipa3_ctx->lan_rx_ring_size = resource_p->lan_rx_ring_size;
 	ipa3_ctx->ipa_wan_skb_page = resource_p->ipa_wan_skb_page;
+	ipa3_ctx->lan_common_page_pool = resource_p->lan_common_page_pool;
 	ipa3_ctx->uc_ctx.ipa_use_uc_holb_monitor =
 		resource_p->ipa_use_uc_holb_monitor;
 	ipa3_ctx->uc_ctx.holb_monitor.poll_period =
@@ -13210,6 +13211,18 @@ static int ipa3_pre_init(const struct ipa3_plat_drv_res *resource_p,
                         resource_p->ipa_gen_rx_cmn_page_pool_sz_factor);
         ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor = get_ipa_gen_rx_cmn_temp_pool_size(
                         resource_p->ipa_gen_rx_cmn_temp_pool_sz_factor);
+	ipa3_ctx->ipa_lan_coal_page_pool_sz_factor =
+		resource_p->lan_coal_page_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_coal_temp_pool_sz_factor =
+		resource_p->lan_coal_temp_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_page_pool_sz_factor =
+		resource_p->lan_cmn_page_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_temp_pool_sz_factor =
+		resource_p->lan_cmn_temp_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR;
 	ipa3_ctx->ipa_config_is_auto = resource_p->ipa_config_is_auto;
 	ipa3_ctx->ipa_mhi_proxy = resource_p->ipa_mhi_proxy;
 	ipa3_ctx->max_num_smmu_cb = resource_p->max_num_smmu_cb;
@@ -13998,6 +14011,7 @@ static int ipa3_v2x_vm_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->wan_rx_ring_size = resource_p->wan_rx_ring_size;
 	ipa3_ctx->lan_rx_ring_size = resource_p->lan_rx_ring_size;
 	ipa3_ctx->ipa_wan_skb_page = resource_p->ipa_wan_skb_page;
+	ipa3_ctx->lan_common_page_pool = resource_p->lan_common_page_pool;
 	ipa3_ctx->uc_ctx.ipa_use_uc_holb_monitor =
 		resource_p->ipa_use_uc_holb_monitor;
 	ipa3_ctx->uc_ctx.holb_monitor.poll_period =
@@ -14064,6 +14078,18 @@ static int ipa3_v2x_vm_pre_init(const struct ipa3_plat_drv_res *resource_p,
                         resource_p->ipa_gen_rx_cmn_page_pool_sz_factor);
         ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor = get_ipa_gen_rx_cmn_temp_pool_size(
                         resource_p->ipa_gen_rx_cmn_temp_pool_sz_factor);
+	ipa3_ctx->ipa_lan_coal_page_pool_sz_factor =
+		resource_p->lan_coal_page_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_coal_temp_pool_sz_factor =
+		resource_p->lan_coal_temp_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_page_pool_sz_factor =
+		resource_p->lan_cmn_page_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_temp_pool_sz_factor =
+		resource_p->lan_cmn_temp_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR;
 	ipa3_ctx->ipa_config_is_auto = resource_p->ipa_config_is_auto;
 	ipa3_ctx->ipa_mhi_proxy = resource_p->ipa_mhi_proxy;
 	ipa3_ctx->max_num_smmu_cb = resource_p->max_num_smmu_cb;
@@ -14698,6 +14724,48 @@ static void get_dts_tx_wrapper_cache_size(struct platform_device *pdev,
 		ipa_drv_res->tx_wrapper_cache_max_size);
 }
 
+
+static void get_dts_ipa_lan_common_page_pool(struct platform_device *pdev,
+	struct ipa3_plat_drv_res *ipa_drv_res)
+{
+	ipa_drv_res->lan_common_page_pool = of_property_read_bool(
+		pdev->dev.of_node, "qcom,ipa-lan-common-page-pool");
+	IPADBG("lan_common_page_pool is set to %d\n",
+		ipa_drv_res->lan_common_page_pool);
+}
+
+/* Read an optional DT pool size factor in 1..max; 0 if absent or invalid. */
+static u32 get_dts_pool_sz_factor(struct platform_device *pdev,
+	const char *prop, u32 max)
+{
+	u32 val;
+
+	if (of_property_read_u32(pdev->dev.of_node, prop, &val))
+		return 0;
+	if (val < 1 || val > max) {
+		IPAERR("Invalid DT %s %u (1..%u), ignored\n", prop, val, max);
+		return 0;
+	}
+	IPADBG("DT %s = %u\n", prop, val);
+	return val;
+}
+
+static void get_dts_ipa_lan_pool_sz_factors(struct platform_device *pdev,
+	struct ipa3_plat_drv_res *ipa_drv_res)
+{
+	ipa_drv_res->lan_coal_page_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-coal-page-pool-sz-factor",
+		IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_MAX);
+	ipa_drv_res->lan_coal_temp_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-coal-temp-pool-sz-factor",
+		IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_MAX);
+	ipa_drv_res->lan_cmn_page_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-cmn-page-pool-sz-factor",
+		IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_MAX);
+	ipa_drv_res->lan_cmn_temp_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-cmn-temp-pool-sz-factor",
+		IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_MAX);
+}
 
 static void get_dts_ipa_gen_rx_cmn_page_pool_sz_factor(struct platform_device *pdev,
                 struct ipa3_plat_drv_res *ipa_drv_res)
@@ -15534,6 +15602,10 @@ static int get_ipa_dts_configuration(struct platform_device *pdev,
 	get_dts_tx_wrapper_cache_size(pdev, ipa_drv_res);
 
 	get_dts_ipa_gen_rx_cmn_page_pool_sz_factor(pdev, ipa_drv_res);
+
+	get_dts_ipa_lan_common_page_pool(pdev, ipa_drv_res);
+
+	get_dts_ipa_lan_pool_sz_factors(pdev, ipa_drv_res);
 
         get_dts_ipa_gen_rx_cmn_temp_pool_sz_factor(pdev, ipa_drv_res);
 
@@ -16913,6 +16985,32 @@ static void ipa_populate_ini_values(struct ipa3_plat_drv_res *ipa_drv_res)
 		if (ipa_drv_res->ipa_gen_rx_cmn_temp_pool_sz_factor) {
 			ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor = ipa_drv_res->ipa_gen_rx_cmn_temp_pool_sz_factor;
 			IPADBG("ipa_gen_rx_cmn_temp_pool_sz_factor: %d\n", ipa_drv_res->ipa_gen_rx_cmn_temp_pool_sz_factor);
+		}
+		/* INI LAN_COAL pool factors, if set, override DT. */
+		if (ipa_drv_res->ipa_lan_coal_page_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_coal_page_pool_sz_factor =
+				ipa_drv_res->ipa_lan_coal_page_pool_sz_factor;
+			IPADBG("ipa_lan_coal_page_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_coal_page_pool_sz_factor);
+		}
+		if (ipa_drv_res->ipa_lan_coal_temp_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_coal_temp_pool_sz_factor =
+				ipa_drv_res->ipa_lan_coal_temp_pool_sz_factor;
+			IPADBG("ipa_lan_coal_temp_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_coal_temp_pool_sz_factor);
+		}
+		/* INI LAN common pool factors, if set, override DT. */
+		if (ipa_drv_res->ipa_lan_cmn_page_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_cmn_page_pool_sz_factor =
+				ipa_drv_res->ipa_lan_cmn_page_pool_sz_factor;
+			IPADBG("ipa_lan_cmn_page_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_cmn_page_pool_sz_factor);
+		}
+		if (ipa_drv_res->ipa_lan_cmn_temp_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_cmn_temp_pool_sz_factor =
+				ipa_drv_res->ipa_lan_cmn_temp_pool_sz_factor;
+			IPADBG("ipa_lan_cmn_temp_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_cmn_temp_pool_sz_factor);
 		}
 	}
 

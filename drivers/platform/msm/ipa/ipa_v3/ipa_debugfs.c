@@ -5252,7 +5252,11 @@ static ssize_t ipa3_read_ini_config(struct file *file, char __user *ubuf,
 		"disable_flow_control_mask = 0x%llx\n"
 		"ipa_napi_threaded = %d\n"
 		"ipa_napi_defer_hard_irqs = %d\n"
-		"ipa_napi_gro_flush_timeout = %ld\n",
+		"ipa_napi_gro_flush_timeout = %ld\n"
+		"ipa_lan_coal_page_pool_sz_factor = %u\n"
+		"ipa_lan_coal_temp_pool_sz_factor = %u\n"
+		"ipa_lan_cmn_page_pool_sz_factor = %u\n"
+		"ipa_lan_cmn_temp_pool_sz_factor = %u\n",
 		res->use_vlan_eth_emac_config,
 		res->use_vlan_eth0_config,
 		res->use_vlan_eth1_config,
@@ -5285,7 +5289,11 @@ static ssize_t ipa3_read_ini_config(struct file *file, char __user *ubuf,
 		res->disable_flow_control_mask,
 		res->napi_threaded_ini,
 		res->napi_defer_hard_irqs_ini,
-		res->napi_gro_flush_timeout_ini);
+		res->napi_gro_flush_timeout_ini,
+		res->ipa_lan_coal_page_pool_sz_factor,
+		res->ipa_lan_coal_temp_pool_sz_factor,
+		res->ipa_lan_cmn_page_pool_sz_factor,
+		res->ipa_lan_cmn_temp_pool_sz_factor);
 
 	if (nbytes == IPA_MAX_MSG_LEN - 1) {
 		IPAERR("ini_config output truncated\n");
