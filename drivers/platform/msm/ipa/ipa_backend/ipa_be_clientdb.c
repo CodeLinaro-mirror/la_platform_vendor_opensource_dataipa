@@ -61,7 +61,8 @@ struct ipa_clientdb_mapping_instance *ipa_db_mappings = NULL;
 
 /*
  * Per-(pdn_iface, ip) catch-all route state for eth backhaul. One rule is
- * installed per WAN interface in WANRTBLv4/v6; refcount tracks flows.
+ * installed per WAN interface in WANRTBLv4 (v4) / COMRTBLv6 (v6); refcount
+ * tracks flows.
  * Keyed per-iface so multi-WAN backhauls each get their own lifecycle.
  */
 struct ipa_be_wan_catchall_state {
@@ -3033,7 +3034,7 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 
 	/*
 	 * For the eth backhaul, the catch-all rule lives once in
-	 * WANRTBLv6 across the lifetime of the backhaul. Take a reference; if
+	 * COMRTBLv6 across the lifetime of the backhaul. Take a reference; if
 	 * one is already installed, just bump the refcount and return.
 	 */
 	if (is_wan_catchall) {
@@ -3133,9 +3134,9 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 		rt_rule_entry->rt_rule_category = IPA_RT_RULE_CAT_LAN2LAN;
 	} else {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-		strscpy(rt_rule->rt_tbl_name, V6_WAN_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
+		strscpy(rt_rule->rt_tbl_name, V6_COMMON_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
 #else
-		strlcpy(rt_rule->rt_tbl_name, V6_WAN_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
+		strlcpy(rt_rule->rt_tbl_name, V6_COMMON_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
 #endif
 		rt_rule->rt_tbl_name[IPA_RESOURCE_NAME_MAX - 1] = '\0';
 
@@ -3178,7 +3179,7 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 
 		rt_rule_entry->rule.hashable = true;
 		if (is_wan_catchall) {
-			/* Catch-all sits at the bottom of WANRTBLv6 via dedicated category */
+			/* Catch-all sits at the bottom of COMRTBLv6 via dedicated category */
 			rt_rule_entry->rt_rule_category = IPA_RT_RULE_CAT_CATCH_ALL;
 			rt_rule_entry->at_rear = true;
 		} else {
