@@ -464,6 +464,7 @@ static int wlan_msg_process(struct ipa_msg_meta *meta, void *buff)
 	void *data_dup = NULL;
 	struct ipa3_push_msg *entry, *next;
 	struct ipa_rc_wlan_intf_info *wlan_intf = NULL;
+	struct ipa_rc_wlan_intf_info *new_wlan_intf = NULL;
 	int cnt = 0, total = 0, max = 0;
 	uint8_t mac[IPA_MAC_ADDR_SIZE];
 	uint8_t mac2[IPA_MAC_ADDR_SIZE];
@@ -489,7 +490,17 @@ static int wlan_msg_process(struct ipa_msg_meta *meta, void *buff)
 
 		if(meta->msg_type == WLAN_AP_CONNECT ||
 			meta->msg_type == WLAN_STA_CONNECT) {
-			mutex_lock(&rc_ctx->rc_lock);
+			/* Preallocate outside the spinlock since rc_lock is
+			 * also taken from softirq context (Rx path); freed
+			 * below if an existing entry is found instead.
+			 */
+			new_wlan_intf = kzalloc(sizeof(*new_wlan_intf), GFP_KERNEL);
+			if (!new_wlan_intf) {
+				WARN(1, "Kzalloc failed\n");
+				return -ENOMEM;
+			}
+
+			spin_lock_bh(&rc_ctx->rc_lock);
 			list_for_each_entry(wlan_intf, &ipa_rc_wlan_info.head, link) {
 				if(strcmp(wlan_intf->name, event_cur_con->name) == 0) {
 					wlan_intf->wlan_msg_type = meta->msg_type;
@@ -498,14 +509,8 @@ static int wlan_msg_process(struct ipa_msg_meta *meta, void *buff)
 				}
 			}
 
-			if(!found) {
-				wlan_intf = kzalloc(sizeof(*wlan_intf), GFP_KERNEL);
-				if (!wlan_intf) {
-					WARN(1, "Kzalloc failed\n");
-					mutex_unlock(&rc_ctx->rc_lock);
-					return -ENOMEM;
-				}
-
+			if (!found) {
+				wlan_intf = new_wlan_intf;
 				strlcpy(wlan_intf->name, event_cur_con->name,
 						sizeof(wlan_intf->name));
 				wlan_intf->wlan_msg_type = meta->msg_type;
@@ -518,8 +523,10 @@ static int wlan_msg_process(struct ipa_msg_meta *meta, void *buff)
 				INIT_LIST_HEAD(&wlan_intf->link);
 				list_add(&wlan_intf->link, &ipa_rc_wlan_info.head);
 				ipa_rc_wlan_info.size++;
+				new_wlan_intf = NULL;
 			}
-			mutex_unlock(&rc_ctx->rc_lock);
+			spin_unlock_bh(&rc_ctx->rc_lock);
+			kfree(new_wlan_intf);
 		}
 
 		mutex_lock(&ipa3_ctx->msg_wlan_client_lock);

@@ -178,7 +178,8 @@ static int ipa_get_generic_stats(unsigned long arg)
 		ipa3_ctx->stats.page_recycle_stats[1].total_replenished;
 	generic_stats->pg_rec_stats.def_temp_repl_buff =
 		ipa3_ctx->stats.page_recycle_stats[1].tmp_alloc;
-	/* Exception stats */
+	/* Exception stats: sum per-exception-type counts across all rc clients */
+	memset(&generic_stats->excep_stats, 0, sizeof(generic_stats->excep_stats));
 	for (ind = 0; ind < MAX_RC_CLIENTS; ind++) {
 		generic_stats->excep_stats.excptn_type_none +=
 			ipa3_ctx->stats.rx_excp_pkts[ind][IPAHAL_PKT_STATUS_EXCEPTION_NONE];
