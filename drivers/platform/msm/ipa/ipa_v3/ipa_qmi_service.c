@@ -2165,7 +2165,7 @@ static struct qmi_msg_handler client_handlers[] = {
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_IPA_INSTALL_UL_FIREWALL_RULES_IND_V01,
-		.ei = ipa3_install_fltr_rule_req_msg_data_v01_ei,
+		.ei = ipa3_configure_ul_firewall_rules_ind_msg_data_v01_ei,
 		.decoded_size = sizeof(
 			struct ipa_configure_ul_firewall_rules_ind_msg_v01),
 		.fn = ipa3_q6_clnt_install_firewall_rules_ind_cb,
