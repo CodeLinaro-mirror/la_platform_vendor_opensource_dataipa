@@ -2249,6 +2249,7 @@ struct ipa_hw_stats_drop {
 
 struct ipa_hw_stats_nat_ct {
 	struct ipahal_stats_init_nat_ct init;
+	void __iomem *mmio;	/* counters in SRAM, for ipa_read_nat_ct_stats() */
 };
 
 struct ipa_hw_stats {
@@ -4562,6 +4563,9 @@ int ipa_get_nat_ct_stats_range(u16 start_index, u16 end_index,
 	struct ipahal_stats_nat_ct *out, u16 out_count);
 
 int ipa_get_nat_ct_stats(u16 counter_index,
+	struct ipahal_stats_nat_ct *out);
+
+int ipa_read_nat_ct_stats(u16 counter_index,
 	struct ipahal_stats_nat_ct *out);
 
 int ipa_be_get_cum_stats(u16 all_pkts_cnt_index,
