@@ -3776,6 +3776,12 @@ int ipa_get_drop_stats(struct ipa_drop_stats_all *out)
 			stats->stats[ep_idx].drop_byte_cnt;
 		ipa3_ctx->hw_stats->drop.stats.client[i].drop_packet_cnt +=
 			stats->stats[ep_idx].drop_packet_cnt;
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+			ipa3_ctx->hw_stats->drop.stats.client[i].accumulated_holb_time +=
+				stats->stats[ep_idx].accumulated_holb_time;
+			ipa3_ctx->hw_stats->drop.stats.client[i].holb_timer_count +=
+				stats->stats[ep_idx].holb_timer_count;
+		}
 	}
 
 
@@ -4935,6 +4941,17 @@ static ssize_t drop_show(struct device *dev, struct device_attribute *attr, char
 			IPA_MAX_MSG_LEN - nbytes,
 			"drop_packet_cnt=%llu\n",
 			out->client[i].drop_packet_cnt);
+
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"accumulated_holb_time=%llu\n",
+				out->client[i].accumulated_holb_time);
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"holb_timer_count=%u\n",
+				out->client[i].holb_timer_count);
+		}
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
 			"\n");
@@ -5510,6 +5527,17 @@ static ssize_t ipa_debugfs_print_drop_stats(struct file *file,
 			IPA_MAX_MSG_LEN - nbytes,
 			"drop_packet_cnt=%llu\n",
 			out->client[i].drop_packet_cnt);
+
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"accumulated_holb_time=%llu\n",
+				out->client[i].accumulated_holb_time);
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"holb_timer_count=%u\n",
+				out->client[i].holb_timer_count);
+		}
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
 			"\n");

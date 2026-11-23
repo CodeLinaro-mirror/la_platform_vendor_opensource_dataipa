@@ -270,10 +270,14 @@ struct ipahal_stats_get_offset_drop {
  * struct ipahal_stats_drop - Packet Drop statistics
  * @drop_packet_cnt: number of packets dropped
  * @drop_byte_cnt: number of bytes dropped
+ * @holb_timer_count: HOLB timer expiry count (IPA HW v7.0+ only, 0 otherwise)
+ * @accumulated_holb_time: accumulated HOLB time (IPA HW v7.0+ only, 0 otherwise)
  */
 struct ipahal_stats_drop {
 	u32 drop_packet_cnt;
 	u32 drop_byte_cnt;
+	u32 holb_timer_count;
+	u64 accumulated_holb_time;
 };
 
 /*
