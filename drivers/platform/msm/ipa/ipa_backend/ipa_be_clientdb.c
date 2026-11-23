@@ -1783,15 +1783,16 @@ static int ipa_ipv4_header_proc_ctx(
 	{
 		hdr_proc_ctx->generic_params.output_ethhdr_negative_offset = 14;
 	}
-	/*
-	 * input_ethhdr_negative_offset is intentionally left 0 (zero-initialised
-	 * by kzalloc/memset above).  ipa_backend operates in IPAv7 ETH traffic
-	 * mode where the packet pointer already points at the Ethernet header.
-	 * The proc_ctx must overwrite the existing ETH header in-place (offset 0
-	 * from the packet start), not write before it as would be required in IP
-	 * traffic mode (where the ETH header is stripped and a negative offset
-	 * from the IP header start is needed).
-	 */
+	/* input_ethhdr_negative_offset needed only for HW < v7.0 */
+	if (ipa_get_hw_type() < IPA_HW_v7_0) {
+
+		if (client_vlan_id)
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 18;
+		else
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 14;
+
+		hdr_proc_ctx->type = IPA_HDR_PROC_ETHII_TO_ETHII_EX;
+	}
 
 	IPA_BE_DBG("input_ethhdr_negative_offset %d, output_ethhdr_negative_offset %d, type: %d\n",
 	hdr_proc_ctx->generic_params.input_ethhdr_negative_offset,
@@ -1916,15 +1917,14 @@ static int ipa_ipv6_header_proc_ctx(
 	{
 		hdr_proc_ctx->generic_params.output_ethhdr_negative_offset = 14;
 	}
-	/*
-	 * input_ethhdr_negative_offset is intentionally left 0 (zero-initialised
-	 * by kzalloc/memset above).  ipa_backend operates in IPAv7 ETH traffic
-	 * mode where the packet pointer already points at the Ethernet header.
-	 * The proc_ctx must overwrite the existing ETH header in-place (offset 0
-	 * from the packet start), not write before it as would be required in IP
-	 * traffic mode (where the ETH header is stripped and a negative offset
-	 * from the IP header start is needed).
-	 */
+	/* input_ethhdr_negative_offset needed only for HW < v7.0 */
+	if (ipa_get_hw_type() < IPA_HW_v7_0) {
+		if (client_vlan_id)
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 18;
+		else
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 14;
+		hdr_proc_ctx->type = IPA_HDR_PROC_ETHII_TO_ETHII_EX;
+	}
 
 	IPA_BE_DBG("input_ethhdr_negative_offset %d, output_ethhdr_negative_offset %d, type: %d\n",
 	hdr_proc_ctx->generic_params.input_ethhdr_negative_offset,

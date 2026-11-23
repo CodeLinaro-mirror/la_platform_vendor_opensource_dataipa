@@ -1772,8 +1772,7 @@ int ipa3_eth_connect(
 
 	/* start uC gsi dbg stats monitor */
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && ipa3_ctx->ipa_hw_type != IPA_HW_v5_2
-		&& (prot != IPA_HW_PROTOCOL_IEMAC ||
-		    ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
+		&& (prot != IPA_HW_PROTOCOL_IEMAC && ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].ch_id
 			= ep->gsi_chan_hdl;
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].dir
@@ -1828,8 +1827,7 @@ int ipa3_eth_connect(
 config_uc_fail:
 	/* stop uC gsi dbg stats monitor */
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && ipa3_ctx->ipa_hw_type != IPA_HW_v5_2
-		&& (prot != IPA_HW_PROTOCOL_IEMAC ||
-		    ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
+		&& (prot != IPA_HW_PROTOCOL_IEMAC && ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].ch_id
 			= 0xff;
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].dir
@@ -1899,8 +1897,7 @@ int ipa3_eth_disconnect(
 
 	/* stop uC gsi dbg stats monitor */
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && ipa3_ctx->ipa_hw_type != IPA_HW_v5_2
-		&& (prot != IPA_HW_PROTOCOL_IEMAC ||
-		    ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
+		&& (prot != IPA_HW_PROTOCOL_IEMAC && ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].ch_id
 			= 0xff;
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].dir
@@ -1954,8 +1951,7 @@ int ipa3_eth_disconnect(
 	IPADBG("client (ep: %d) disconnected\n", ep_idx);
 
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && ipa3_ctx->ipa_hw_type != IPA_HW_v5_2
-		&& (prot != IPA_HW_PROTOCOL_IEMAC ||
-		    ipa3_ctx->ipa_hw_type < IPA_HW_v7_0))
+		&& (prot != IPA_HW_PROTOCOL_IEMAC && ipa3_ctx->ipa_hw_type < IPA_HW_v7_0))
 		ipa3_uc_debug_stats_dealloc(prot);
 	if (IPA_CLIENT_IS_PROD(client_type))
 	{
@@ -2126,8 +2122,7 @@ int ipa3_eth_enable(
 
 	/* start uC gsi dbg stats monitor */
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && ipa3_ctx->ipa_hw_type != IPA_HW_v5_2
-		&& (prot != IPA_HW_PROTOCOL_IEMAC ||
-		    ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
+		&& (prot != IPA_HW_PROTOCOL_IEMAC && ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].ch_id
 			= ep->gsi_chan_hdl;
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].dir
@@ -2240,8 +2235,7 @@ int ipa3_eth_disable(
 
 	/* stop uC gsi dbg stats monitor */
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && ipa3_ctx->ipa_hw_type != IPA_HW_v5_2
-		&& (prot != IPA_HW_PROTOCOL_IEMAC ||
-		    ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
+		&& (prot != IPA_HW_PROTOCOL_IEMAC && ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)) {
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].ch_id
 			= 0xff;
 		ipa3_ctx->gsi_info[prot].ch_id_info[id].dir
