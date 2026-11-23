@@ -14340,28 +14340,29 @@ static int get_ipa_dts_pm_info(struct platform_device *pdev,
 		return -EFAULT;
 	}
 
-	/* read turbo_l1 AB IB value */
-	result = of_property_read_u32_array(pdev->dev.of_node,
-			"qcom,turbo_l1",
-			ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L1],
-			ipa_drv_res->icc_num_paths *
-			IPA_ICC_TYPE_MAX);
-	if (result) {
-		IPAERR("invalid property qcom,turbo\n");
-		return -EFAULT;
-	}
+	if (ipa_drv_res->ipa_hw_type >= IPA_HW_v7_0) {
+		/* read turbo_l1 AB IB value */
+		result = of_property_read_u32_array(pdev->dev.of_node,
+				"qcom,turbo_l1",
+				ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L1],
+				ipa_drv_res->icc_num_paths *
+				IPA_ICC_TYPE_MAX);
+		if (result) {
+			IPAERR("invalid property qcom,turbo\n");
+			return -EFAULT;
+		}
 
-	/* read turbo_l3 AB IB value */
-	result = of_property_read_u32_array(pdev->dev.of_node,
-			"qcom,turbo_l3",
-			ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L3],
-			ipa_drv_res->icc_num_paths *
-			IPA_ICC_TYPE_MAX);
-	if (result) {
-		IPAERR("invalid property qcom,turbo\n");
-		return -EFAULT;
+		/* read turbo_l3 AB IB value */
+		result = of_property_read_u32_array(pdev->dev.of_node,
+				"qcom,turbo_l3",
+				ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L3],
+				ipa_drv_res->icc_num_paths *
+				IPA_ICC_TYPE_MAX);
+		if (result) {
+			IPAERR("invalid property qcom,turbo\n");
+			return -EFAULT;
+		}
 	}
-
 	result = of_property_read_u32_array(pdev->dev.of_node,
 		"qcom,throughput-threshold",
 		ipa_drv_res->pm_init.default_threshold,
