@@ -156,6 +156,8 @@ ifneq ($(CONFIG_LOCALVERSION), "-perf")
 include $(srctree)/../../../dataipa/config/dataipa_debug.conf
 LINUXINCLUDE    += -include $(srctree)/../../../dataipa/config/dataipa_debug.h
 endif
+include $(DATAIPADRVTOP)/../../../config/dataipa_nat_lib.conf
+LINUXINCLUDE    += -include $(DATAIPADRVTOP)/../../../config/dataipa_nat_lib.h
 else
 $(warning DATAIPADRVTOP is set to: $(DATAIPADRVTOP))
 LINUXINCLUDE    += -include $(DATAIPADRVTOP)/../../../config/dataipa.h
@@ -164,6 +166,8 @@ ifneq ($(CONFIG_LOCALVERSION), "-perf")
 include $(DATAIPADRVTOP)/../../../config/dataipa_debug.conf
 LINUXINCLUDE    += -include $(DATAIPADRVTOP)/../../../config/dataipa_debug.h
 endif
+include $(DATAIPADRVTOP)/../../../config/dataipa_nat_lib.conf
+LINUXINCLUDE    += -include $(DATAIPADRVTOP)/../../../config/dataipa_nat_lib.h
 endif
 endif
 
