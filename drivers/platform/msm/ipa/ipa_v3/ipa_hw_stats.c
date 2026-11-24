@@ -87,6 +87,40 @@ static void ipa_hw_stats_add_wlan_cons(
 	}
 }
 
+/* Register the other EMACs' CONS pipes (BE + QoS DL) as destinations for
+ * ETH -> ETH (ETH WAN) tethering stats. @inst is the producer's EMAC.
+ * v7.0+ only: older targets have one EMAC and a much smaller SRAM partition.
+ */
+static void ipa_hw_stats_add_eth_peer_cons(
+	struct ipa_teth_stats_endpoints *teth_stats_init, int ep_index, int inst)
+{
+	static const enum ipa_client_type eth_cons[][3] = {
+		{ IPA_CLIENT_ETHERNET_CONS, IPA_CLIENT_ETHERNET_QOS_CONS,
+		  IPA_CLIENT_ETHERNET_QOS2_CONS },
+		{ IPA_CLIENT_ETHERNET2_CONS, IPA_CLIENT_ETHERNET2_QOS_CONS,
+		  IPA_CLIENT_ETHERNET2_QOS2_CONS },
+		{ IPA_CLIENT_ETHERNET3_CONS, IPA_CLIENT_ETHERNET3_QOS_CONS,
+		  IPA_CLIENT_ETHERNET3_QOS2_CONS },
+	};
+	u32 reg_idx, mask;
+	int i, j;
+
+	if (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(eth_cons); i++) {
+		if (i == inst)
+			continue;
+		for (j = 0; j < ARRAY_SIZE(eth_cons[i]); j++) {
+			mask = ipa_hw_stats_get_ep_bit_n_idx(eth_cons[i][j],
+				&reg_idx);
+			if (mask)
+				teth_stats_init->dst_ep_mask[ep_index][reg_idx]
+					|= mask;
+		}
+	}
+}
+
 /* ETH-header-byte is meaningful only on pipes that carry L2 frames
  * (Ethernet/WLAN).
  */
@@ -919,6 +953,9 @@ int ipa_hw_stats_init(void)
 
 		/* enable ETH -> WLAN (LAN2LAN) tethering stats */
 		ipa_hw_stats_add_wlan_cons(teth_stats_init, ep_index);
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 0);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -945,6 +982,9 @@ int ipa_hw_stats_init(void)
 
 		/* enable ETH -> WLAN (LAN2LAN) tethering stats */
 		ipa_hw_stats_add_wlan_cons(teth_stats_init, ep_index);
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 1);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -968,6 +1008,9 @@ int ipa_hw_stats_init(void)
 				&reg_idx);
 			teth_stats_init->dst_ep_mask[ep_index][reg_idx] |= mask;
 		}
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 0);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -991,6 +1034,9 @@ int ipa_hw_stats_init(void)
 				&reg_idx);
 			teth_stats_init->dst_ep_mask[ep_index][reg_idx] |= mask;
 		}
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 1);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -1014,6 +1060,9 @@ int ipa_hw_stats_init(void)
 				&reg_idx);
 			teth_stats_init->dst_ep_mask[ep_index][reg_idx] |= mask;
 		}
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 2);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
