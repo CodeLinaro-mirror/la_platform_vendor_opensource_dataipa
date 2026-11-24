@@ -1416,6 +1416,79 @@ static int ipahal_parse_stats_drop_v5_0(void *init_params, void *raw_stats,
 	return 0;
 }
 
+static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_drop_v7_0(
+	void *params, bool is_atomic_ctx)
+{
+	struct ipahal_stats_init_pyld *pyld;
+	struct ipahal_stats_init_drop *in =
+		(struct ipahal_stats_init_drop *)params;
+	int entries = 0;
+	int i;
+
+	for (i = 0; i < IPAHAL_PIPE_REG_NUM; i++)
+		entries += _count_ones(in->enabled_bitmask[i]);
+	IPAHAL_DBG_LOW("entries = %d\n", entries);
+	pyld = IPAHAL_MEM_ALLOC(sizeof(*pyld) +
+		entries * sizeof(struct ipahal_stats_drop_hw_v7_0),
+		is_atomic_ctx);
+	if (!pyld)
+		return NULL;
+
+	pyld->len = entries * sizeof(struct ipahal_stats_drop_hw_v7_0);
+
+	return pyld;
+}
+
+static int ipahal_get_offset_drop_v7_0(void *params,
+	struct ipahal_stats_offset *out)
+{
+	struct ipahal_stats_get_offset_drop *in =
+		(struct ipahal_stats_get_offset_drop *)params;
+	int entries = 0;
+	int i;
+
+	for (i = 0; i < IPAHAL_PIPE_REG_NUM; i++)
+		entries += _count_ones(in->init.enabled_bitmask[i]);
+	IPAHAL_DBG_LOW("entries %d\n", entries);
+
+	out->offset = 0;
+	out->size = entries * sizeof(struct ipahal_stats_drop_hw_v7_0);
+
+	return 0;
+}
+
+static int ipahal_parse_stats_drop_v7_0(void *init_params, void *raw_stats,
+	void *parsed_stats)
+{
+	struct ipahal_stats_init_drop *init =
+		(struct ipahal_stats_init_drop *)init_params;
+	struct ipahal_stats_drop_hw_v7_0 *raw_hw =
+		(struct ipahal_stats_drop_hw_v7_0 *)raw_stats;
+	struct ipahal_stats_drop_all *out =
+		(struct ipahal_stats_drop_all *)parsed_stats;
+	int stat_idx = 0;
+	int i, reg_idx;
+
+	memset(out, 0, sizeof(*out));
+	IPAHAL_DBG_LOW("\n");
+	for (i = 0; i < IPAHAL_PIPES_NUM; i++) {
+		reg_idx = ipahal_get_ep_reg_idx(i);
+		if (init->enabled_bitmask[reg_idx] & ipahal_get_ep_bit(i)) {
+			out->stats[i].drop_byte_cnt =
+				raw_hw[stat_idx].legacy.drop_byte_cnt;
+			out->stats[i].drop_packet_cnt =
+				raw_hw[stat_idx].legacy.drop_packet_cnt;
+			out->stats[i].accumulated_holb_time =
+				raw_hw[stat_idx].accumulated_holb_time;
+			out->stats[i].holb_timer_count =
+				raw_hw[stat_idx].holb_timer_count;
+			stat_idx++;
+		}
+	}
+
+	return 0;
+}
+
 static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_nat_ct(
 	void *params, bool is_atomic_ctx)
 {
@@ -1603,6 +1676,11 @@ static struct ipahal_hw_stats_obj
 		ipahal_generate_init_pyld_nat_ct,
 		ipahal_get_offset_nat_ct,
 		ipahal_parse_stats_nat_ct
+	},
+	[IPA_HW_v7_0][IPAHAL_HW_STATS_DROP] = {
+		ipahal_generate_init_pyld_drop_v7_0,
+		ipahal_get_offset_drop_v7_0,
+		ipahal_parse_stats_drop_v7_0
 	},
 };
 

@@ -296,6 +296,12 @@ static int ipa_get_generic_stats(unsigned long arg)
 		holb_disc_stats_ptr->client_type = i;
 		holb_disc_stats_ptr->num_drp_cnt = out->client[i].drop_packet_cnt;
 		holb_disc_stats_ptr->num_drp_bytes = out->client[i].drop_byte_cnt;
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+			holb_disc_stats_ptr->holb_timer_count =
+				out->client[i].holb_timer_count;
+			holb_disc_stats_ptr->accumulated_holb_time =
+				out->client[i].accumulated_holb_time;
+		}
 		holb_disc_stats_ptr = (struct holb_discard_stats *)((
 			uint64_t)holb_disc_stats_ptr + sizeof(struct holb_discard_stats));
 	}
