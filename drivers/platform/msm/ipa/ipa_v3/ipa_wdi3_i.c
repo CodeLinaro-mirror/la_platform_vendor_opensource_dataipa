@@ -1264,6 +1264,10 @@ int ipa3_conn_wdi3_pipes(struct ipa_wdi_conn_in_params *in,
 
 		/* only 32 bit lsb is used */
 		db_addr = ioremap((phys_addr_t)(evt_ring_db_addr_low), 4);
+		if (!db_addr) {
+			result = -ENOMEM;
+			goto fail;
+		}
 		/*
 		 * IPA/GSI driver should ring the event DB once after
 		 * initialization of the event, with a value that is
@@ -1279,6 +1283,7 @@ int ipa3_conn_wdi3_pipes(struct ipa_wdi_conn_in_params *in,
 		iowrite32(db_val, db_addr);
 		IPADBG("RX1 base_addr 0x%llx evt wp val: 0x%x\n",
 			ep_rx1->gsi_mem_info.evt_ring_base_addr, db_val);
+		iounmap(db_addr);
 	}
 
 	/* setup tx ep cfg */
@@ -1382,6 +1387,10 @@ int ipa3_conn_wdi3_pipes(struct ipa_wdi_conn_in_params *in,
 
 	/* only 32 bit lsb is used */
 	db_addr = ioremap((phys_addr_t)(evt_ring_db_addr_low), 4);
+	if (!db_addr) {
+		result = -ENOMEM;
+		goto fail;
+	}
 	/*
 	 * IPA/GSI driver should ring the event DB once after
 	 * initialization of the event, with a value that is
@@ -1397,12 +1406,17 @@ int ipa3_conn_wdi3_pipes(struct ipa_wdi_conn_in_params *in,
 	iowrite32(db_val, db_addr);
 	IPADBG("RX base_addr 0x%llx evt wp val: 0x%x\n",
 		ep_rx->gsi_mem_info.evt_ring_base_addr, db_val);
+	iounmap(db_addr);
 
 	gsi_query_evt_ring_db_addr(ep_tx->gsi_evt_ring_hdl,
 		&evt_ring_db_addr_low, &evt_ring_db_addr_high);
 
 	/* only 32 bit lsb is used */
 	db_addr = ioremap((phys_addr_t)(evt_ring_db_addr_low), 4);
+	if (!db_addr) {
+		result = -ENOMEM;
+		goto fail;
+	}
 	/*
 	 * IPA/GSI driver should ring the event DB once after
 	 * initialization of the event, with a value that is
@@ -1420,12 +1434,13 @@ int ipa3_conn_wdi3_pipes(struct ipa_wdi_conn_in_params *in,
 	IPADBG("db_addr %u  TX base_addr 0x%llx evt wp val: 0x%x\n",
 		evt_ring_db_addr_low,
 		ep_tx->gsi_mem_info.evt_ring_base_addr, db_val);
+	iounmap(db_addr);
 
 	/* setup tx1 ep cfg */
 	if (in->is_tx1_used &&
 		(ipa_ep_idx_tx1 !=
 		IPA_EP_NOT_ALLOCATED) && (ipa_ep_idx_tx1 <
-		IPA_MAX_NUM_PIPES)) {
+		ipa3_get_max_num_pipes())) {
 		ep_tx1->valid = 1;
 		ep_tx1->client = tx1_client;
 		result = ipa3_disable_data_path(ipa_ep_idx_tx1);
@@ -1499,6 +1514,10 @@ int ipa3_conn_wdi3_pipes(struct ipa_wdi_conn_in_params *in,
 			&evt_ring_db_addr_low, &evt_ring_db_addr_high);
 		/* only 32 bit lsb is used */
 		db_addr = ioremap((phys_addr_t)(evt_ring_db_addr_low), 4);
+		if (!db_addr) {
+			result = -ENOMEM;
+			goto fail;
+		}
 		/*
 		 * IPA/GSI driver should ring the event DB once after
 		 * initialization of the event, with a value that is
@@ -1516,6 +1535,7 @@ int ipa3_conn_wdi3_pipes(struct ipa_wdi_conn_in_params *in,
 		IPADBG("db_addr %u  TX1 base_addr 0x%llx evt wp val: 0x%x\n",
 			evt_ring_db_addr_low,
 			ep_tx1->gsi_mem_info.evt_ring_base_addr, db_val);
+		iounmap(db_addr);
 	}
 
 fail:

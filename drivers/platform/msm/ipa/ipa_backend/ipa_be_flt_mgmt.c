@@ -2191,7 +2191,12 @@ int ipa_be_v4_add_uplink_filter_rule(struct ipa_ipv4_rule_create_msg v4_msg, boo
 		}
 	}
 
-	if (base_new_group && xlat_new_group) {
+	/*
+	 * On an acquire failure xlat_group is NULL and both flags are already
+	 * false (ipa_ul_group_acquire() zeroes them first). Test xlat_group
+	 * explicitly so the combined install never dereferences NULL.
+	 */
+	if (base_new_group && xlat_new_group && xlat_group) {
 		/* Combined: both groups are brand new in this exact call. */
 		retval = ipa_be_v4_build_install_uplink_rows(base_group, xlat_group, NULL,
 				rx_prop, ext_prop, has_vlan, vlan_id, client_iface, pdn_mux_id);

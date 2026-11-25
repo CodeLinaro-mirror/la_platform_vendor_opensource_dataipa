@@ -6210,6 +6210,12 @@ static void ipa_be_iface_ep_cache_put(int iface_idx, int ep)
 			(ipa_be_iface_ep_cache_next + 1) % IPA_BE_IFACE_EP_CACHE_SIZE;
 	}
 
+	/* slot is always in range here; kept explicit for static analysis. */
+	if (WARN_ON(slot < 0 || slot >= IPA_BE_IFACE_EP_CACHE_SIZE)) {
+		mutex_unlock(&ipa_be_iface_ep_cache_lock);
+		return;
+	}
+
 	ipa_be_iface_ep_cache[slot].iface_idx = iface_idx;
 	ipa_be_iface_ep_cache[slot].ep = ep;
 	ipa_be_iface_ep_cache[slot].valid = true;
@@ -6286,7 +6292,7 @@ static int ipa_be_flush_flows(int iface_idx)
 	mutex_unlock(&ipa_be_nat_mgmt_lock);
 
 	for (i = 0; i < max; i++) {
-		nat_table_entry local;
+		nat_table_entry local = {0};
 		struct ipahal_stats_nat_ct stats = {};
 		uint32_t ts __maybe_unused = 0;
 		struct ipa_ipv4_rule_destroy_msg dmsg;
@@ -6466,7 +6472,7 @@ v6_path:
 	max = NatBase->m_maxEntries;
 	mutex_unlock(&ipa_be_nat_mgmt_lock);
 	for (i = 0; i < max; i++) {
-		struct ipv6_ct_entry local6;
+		struct ipv6_ct_entry local6 = {0};
 		u8 proto = 0;
 		struct ipahal_stats_nat_ct stats6 = {};
 		uint32_t ts6 __maybe_unused = 0;
@@ -6647,7 +6653,8 @@ void ipa_be_signal_iface_online(int iface_idx)
 {
 	int ep = ipa_be_get_ep_for_intf(iface_idx);
 
-	if (ep >= 0) {
+	/* A negative iface_idx (IPA_BE_IFACE_ANY) is never a real ifindex. */
+	if (iface_idx >= 0 && ep >= 0) {
 		ipa_be_iface_ep_cache_put(iface_idx, ep);
 		/*
 		 * Closing half of a suspend/resume recovery. The offline half

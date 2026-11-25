@@ -3143,7 +3143,7 @@ static int ipa3_setup_apps_wan_cons_pipes(
 	struct net_device *dev)
 {
 	struct ipa_sys_connect_params *ipa_wan_ep_cfg;
-	int ep_idx, coal_ep_idx;
+	int ep_idx, coal_ep_idx = IPA_EP_NOT_ALLOCATED;
 	int rc = 0;
 	int wan_hdl;
 	bool v2x_check = false;

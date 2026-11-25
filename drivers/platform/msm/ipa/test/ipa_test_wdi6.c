@@ -1179,6 +1179,9 @@ static int ipa_wdi6_send_one_packet(void)
 
 	/* populate packet content */
 	rx_uc_db = ioremap(test_wdi6_ctx->rx_uc_db_pa, DB_REGISTER_SIZE);
+	if (!rx_uc_db)
+		return -ENOMEM;
+
 	num_words = sizeof(struct wdi6_rx_transfer_ring_ele) / 4;
 	idx = rx_uc_db_local / num_words;
 	packet = (u32 *)test_wdi6_ctx->rx_bufs[rx_bf_idx].base +
@@ -1241,6 +1244,7 @@ static int ipa_wdi6_send_one_packet(void)
 		if (loop_cnt == 1000) {
 			IPA_UT_ERR("transfer timeout!\n");
 			TEST_WDI6_DUMP_GSI_REGS();
+			iounmap(rx_uc_db);
 			return -EFAULT;
 		}
 		usleep_range(1000, 1001);
@@ -1266,6 +1270,7 @@ static int ipa_wdi6_send_one_packet(void)
 		rx_event->buffer_addr_hi !=
 		rx_buf.buffer_addr_high) {
 		IPA_UT_ERR("rx event ring buf addr doesn't match.\n");
+		iounmap(rx_uc_db);
 		BUG();
 		return -EFAULT;
 	}
@@ -1301,11 +1306,16 @@ static int ipa_wdi6_send_one_packet(void)
 		IPA_UT_ERR("recv packet doesn't match.\n");
 		IPA_UT_ERR("packet: %d packet_recv: %d\n", PACKET_CONTENT,
 			*packet_recv);
+		iounmap(rx_uc_db);
 		return -EFAULT;
 	}
 	IPA_UT_INFO("recv packet matches!! Recycling the buffer ...\n");
 	/* recycle buffer */
 	tx_uc_db = ioremap(test_wdi6_ctx->tx_uc_db_pa, DB_REGISTER_SIZE);
+	if (!tx_uc_db) {
+		iounmap(rx_uc_db);
+		return -ENOMEM;
+	}
 	num_words = sizeof(struct wdi6_tx_transfer_ring_ele) / 4;
 	idx = tx_uc_db_local / num_words;
 	IPA_UT_DBG("tx_db_local: %u idx %d\n", tx_uc_db_local, idx);
@@ -1322,6 +1332,8 @@ static int ipa_wdi6_send_one_packet(void)
 	dma_wmb();
 	iowrite32(tx_uc_db_local, tx_uc_db);
 	tx_bf_idx = (tx_bf_idx + 1) % NUM_TX_BUFS;
+	iounmap(rx_uc_db);
+	iounmap(tx_uc_db);
 	return 0;
 }
 
@@ -1478,6 +1490,9 @@ static int ipa_wdi6_send_multi_packet(void)
 	/* populate packet content */
 	num_words = sizeof(struct wdi6_rx_transfer_ring_ele) / 4;
 	rx_uc_db = ioremap(test_wdi6_ctx->rx_uc_db_pa, DB_REGISTER_SIZE);
+	if (!rx_uc_db)
+		return -ENOMEM;
+
 	for (i = 0; i < NUM_MULTI_PKT; i++) {
 		idx = rx_uc_db_local / num_words;
 		packet = (u32 *)test_wdi6_ctx->rx_bufs[rx_bf_idx].base
@@ -1530,6 +1545,7 @@ static int ipa_wdi6_send_multi_packet(void)
 		if (loop_cnt == 1000) {
 			IPA_UT_ERR("transfer timeout!\n");
 			// BUG(); // Commented out to prevent kernel panic
+			iounmap(rx_uc_db);
 			return -EFAULT;
 		}
 		usleep_range(1000, 1001);
@@ -1555,6 +1571,7 @@ static int ipa_wdi6_send_multi_packet(void)
 		rx_event->buffer_addr_hi !=
 		rx_buf.buffer_addr_high) {
 		IPA_UT_ERR("rx event ring buf addr doesn't match.\n");
+		iounmap(rx_uc_db);
 		return -EFAULT;
 	}
 	num_words = sizeof(struct wdi6_tx_event_ring_ele)/4;
@@ -1585,6 +1602,7 @@ static int ipa_wdi6_send_multi_packet(void)
 		IPA_UT_ERR("recv packet doesn't match.\n");
 		IPA_UT_ERR("packet: %d packet_recv: %d\n",
 			multi_pkt_array[0], *packet_recv);
+		iounmap(rx_uc_db);
 		return -EFAULT;
 	}
 
@@ -1592,6 +1610,10 @@ static int ipa_wdi6_send_multi_packet(void)
 
 	/* recycle buffer */
 	tx_uc_db = ioremap(test_wdi6_ctx->tx_uc_db_pa, DB_REGISTER_SIZE);
+	if (!tx_uc_db) {
+		iounmap(rx_uc_db);
+		return -ENOMEM;
+	}
 	num_words = sizeof(struct wdi6_tx_transfer_ring_ele) / 4;
 
 	for (i = 0; i < NUM_MULTI_PKT; i++) {
@@ -1615,6 +1637,8 @@ static int ipa_wdi6_send_multi_packet(void)
 	dma_wmb();
 	iowrite32(tx_uc_db_local, tx_uc_db);
 	tx_bf_idx = (tx_bf_idx + NUM_MULTI_PKT) % NUM_TX_BUFS;
+	iounmap(rx_uc_db);
+	iounmap(tx_uc_db);
 	return 0;
 }
 

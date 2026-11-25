@@ -524,7 +524,7 @@ EXPORT_SYMBOL(ipa_be_clientdb_get_mapping_by_ip_locked);
 int ipa_client_db_mapping_add(struct ipa_clientdb_mapping_instance *mi, int vlan_id, ip_addr_t address,
 						ipa_db_mapping_final_callback_t final, void *arg)
 {
-	ipa_db_mapping_hash_t hash_index, mac_hash_index;
+	ipa_db_mapping_hash_t hash_index, mac_hash_index = 0;
 	char addr_str[IPA_IP_STR_BUFLEN], mi_addr_str[IPA_IP_STR_BUFLEN];
 
 	if (!mi) {
@@ -1464,6 +1464,14 @@ static int ipa_eth_hdr_init(mac_addr_t client_mac, char *name, enum ipa_ip_type 
 		uint16_t vlan_tci = htons((uint16_t)(vlan_tag & 0xFFFF));
 		int et_pos = sCopyHeader.eth2_ofst + 2 * IPA_MAC_ADDR_SIZE;
 		uint16_t tpid_at_et;
+
+		/* After et_pos we need the 4B 802.1Q tag plus the 2B EtherType. */
+		if (et_pos < 0 ||
+		    et_pos > IPA_HDR_MAX_SIZE - (4 + sizeof(tpid_at_et))) {
+			IPA_BE_ERR("VLAN offset %d out of bounds\n", et_pos);
+			res = -EFAULT;
+			goto fail;
+		}
 
 		memcpy(&tpid_at_et, &pHeaderDescriptor->hdr[0].hdr[et_pos],
 		       sizeof(tpid_at_et));
