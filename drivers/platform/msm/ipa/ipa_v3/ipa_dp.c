@@ -470,7 +470,12 @@ static int ipa3_aux_napi_poll_tx_complete(struct napi_struct *napi_tx,
 	gsi_ring_evt_doorbell_polling_mode(sys->ep->gsi_chan_hdl);
 
 	if (tx_done < budget) {
-		napi_complete(napi_tx);
+		/*
+		 * false: NAPI core re-polls from its timer (defer_hard_irqs)
+		 * or rescheduled us; stay in polling mode, keep the vote.
+		 */
+		if (!napi_complete_done(napi_tx, tx_done))
+			return tx_done;
 		ret = ipa3_tx_switch_to_intr_mode(sys);
 #if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
 		/* if we got an EOT while we marked NAPI as complete */
@@ -1710,6 +1715,8 @@ int ipa_setup_sys_pipe(struct ipa_sys_connect_params *sys_in, u32 *clnt_hdl)
 			napi_enable(&ep->sys->napi_tx);
 			IPADBG("napi_enable on producer client %d completed",
 				sys_in->client);
+			if (sys_in->client == IPA_CLIENT_APPS_LAN_PROD)
+				ipa3_napi_pin_lan_tx(&ep->sys->napi_tx);
 		}
 	}
 
@@ -8293,7 +8300,12 @@ start_poll:
 	 */
 	if (cnt < weight && ep->sys->len > IPA_DEFAULT_SYS_YELLOW_WM &&
 	    (!lan_def_sys || lan_def_sys->len > IPA_DEFAULT_SYS_YELLOW_WM)) {
-		napi_complete(ep->sys->napi_obj);
+		/*
+		 * false: NAPI core re-polls from its timer (defer_hard_irqs)
+		 * or rescheduled us; stay in polling mode, keep the vote.
+		 */
+		if (!napi_complete_done(ep->sys->napi_obj, cnt))
+			return cnt;
 		IPA_STATS_INC_CNT(ep->sys->napi_comp_cnt);
 		ret = ipa3_rx_switch_to_intr_mode(ep->sys);
 #if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)

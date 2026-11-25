@@ -67,6 +67,9 @@ void ipa_ini_set_all_defaults(struct ipa3_plat_drv_res *drv_res)
 	drv_res->nat_stats_max_counters_v4 = IPA_STATS_COUNTER_DEFAULT;
 	drv_res->nat_stats_max_counters_v6 = IPA_STATS_COUNTER_DEFAULT;
 	drv_res->disable_flow_control_mask = 0;
+	drv_res->napi_threaded_ini = -1;
+	drv_res->napi_defer_hard_irqs_ini = -1;
+	drv_res->napi_gro_flush_timeout_ini = -1;
 }
 
 /* Valid range is [0, IPA_STATS_COUNTER_DEFAULT]; out-of-range falls back to the default. */
@@ -586,6 +589,33 @@ static int ipa_param_handler(const char *key_store,
 					else
 					{
 						IPAERR("Error in converting '%s' value\n", value_store);
+					}
+					break;
+				case IPA_NAPI_THREADED:
+					status = CONVERT_TO_BOOL(value_store, config);
+					if (!status) {
+						IPADBG("ipa_napi_threaded '%s' is %d", value_store, config);
+						drv_res->napi_threaded_ini = config;
+					} else {
+						IPAERR("Error in converting '%s' value\n", value_store);
+					}
+					break;
+				case IPA_NAPI_DEFER_HARD_IRQS:
+					status = CONVERT_TO_UINT(value_store, value);
+					if (!status && value <= S32_MAX) {
+						IPADBG("ipa_napi_defer_hard_irqs '%s' is %u", value_store, value);
+						drv_res->napi_defer_hard_irqs_ini = value;
+					} else {
+						IPAERR("Invalid ipa_napi_defer_hard_irqs value '%s'\n", value_store);
+					}
+					break;
+				case IPA_NAPI_GRO_FLUSH_TIMEOUT:
+					status = CONVERT_TO_UINT(value_store, value);
+					if (!status && value <= S32_MAX) {
+						IPADBG("ipa_napi_gro_flush_timeout '%s' is %u ns", value_store, value);
+						drv_res->napi_gro_flush_timeout_ini = value;
+					} else {
+						IPAERR("Invalid ipa_napi_gro_flush_timeout value '%s'\n", value_store);
 					}
 					break;
 				}
