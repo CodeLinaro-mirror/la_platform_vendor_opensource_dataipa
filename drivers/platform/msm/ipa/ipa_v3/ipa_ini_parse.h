@@ -43,6 +43,10 @@ enum ipa_ini_file_param {
 		IPA_NAPI_THREADED,
 		IPA_NAPI_DEFER_HARD_IRQS,
 		IPA_NAPI_GRO_FLUSH_TIMEOUT,
+		IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_INI,
+		IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_INI,
+		IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_INI,
+		IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_INI,
 		IPA_PARAM_MAX,
 	};
 
@@ -80,6 +84,10 @@ static char ipa_ini_param[IPA_PARAM_MAX][IPA_PARAM_STR_LENGTH] = {
 		"ipa_napi_threaded",
 		"ipa_napi_defer_hard_irqs",
 		"ipa_napi_gro_flush_timeout",
+		"ipa_lan_coal_page_pool_sz_factor",
+		"ipa_lan_coal_temp_pool_sz_factor",
+		"ipa_lan_cmn_page_pool_sz_factor",
+		"ipa_lan_cmn_temp_pool_sz_factor",
 	};
 
 /* Parses the INI firmware file into @ipa_drv_res; missing/invalid fields fall back to defaults. */

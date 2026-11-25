@@ -112,6 +112,24 @@
 #define IPA_GENERIC_RX_PAGE_POOL_SZ_FACTOR 2
 #define IPA_GENERIC_RX_CMN_PAGE_POOL_SZ_FACTOR 5
 #define IPA_GENERIC_RX_CMN_TEMP_POOL_SZ_FACTOR 3
+/*
+ * LAN_COAL page pool sizes, in units of (rx_pool_sz + 1). Set by INI,
+ * else DT, else these defaults.
+ */
+#define IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR 2
+#define IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR 1
+/* Upper bounds accepted from DT/INI. */
+#define IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_MAX 5
+#define IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_MAX 3
+/*
+ * LAN common page pool (LAN_COAL + LAN_CONS) sizes. Set by INI, else DT,
+ * else the same defaults as the WAN common page pool.
+ */
+#define IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR IPA_GENERIC_RX_CMN_PAGE_POOL_SZ_FACTOR
+#define IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR IPA_GENERIC_RX_CMN_TEMP_POOL_SZ_FACTOR
+/* Upper bounds accepted from DT/INI. */
+#define IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_MAX 5
+#define IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_MAX 3
 #define IPA_UC_FINISH_MAX 6
 #define IPA_UC_WAIT_MIN_SLEEP 1000
 #define IPA_UC_WAII_MAX_SLEEP 1200
@@ -3240,6 +3258,10 @@ struct ipa3_context {
 	u32 tx_wrapper_cache_max_size;
 	u32 ipa_gen_rx_cmn_page_pool_sz_factor;
         u32 ipa_gen_rx_cmn_temp_pool_sz_factor;
+	u32 ipa_lan_coal_page_pool_sz_factor;
+	u32 ipa_lan_coal_temp_pool_sz_factor;
+	u32 ipa_lan_cmn_page_pool_sz_factor;
+	u32 ipa_lan_cmn_temp_pool_sz_factor;
 	struct ipa3_app_clock_vote app_clock_vote;
 	bool clients_registered;
 	bool ipa_gpi_event_rp_ddr;
@@ -3411,6 +3433,13 @@ struct ipa3_plat_drv_res {
 	bool ipa_endp_delay_wa;
 	bool skip_ieob_mask_wa;
 	bool ipa_wan_skb_page;
+	bool lan_common_page_pool;
+	/* DT LAN_COAL page/temp pool size factors, 0 not set */
+	u32 lan_coal_page_pool_sz_factor_dt;
+	u32 lan_coal_temp_pool_sz_factor_dt;
+	/* DT LAN common page/temp pool size factors, 0 not set */
+	u32 lan_cmn_page_pool_sz_factor_dt;
+	u32 lan_cmn_temp_pool_sz_factor_dt;
 	u32 icc_num_cases;
 	u32 icc_num_paths;
 	const char *icc_path_name[IPA_ICC_PATH_MAX];
@@ -3477,6 +3506,12 @@ struct ipa3_plat_drv_res {
 	 */
 	int napi_defer_hard_irqs_ini;
 	long napi_gro_flush_timeout_ini;
+	/* INI LAN_COAL page/temp pool size factors, 0 not set */
+	u32 ipa_lan_coal_page_pool_sz_factor;
+	u32 ipa_lan_coal_temp_pool_sz_factor;
+	/* INI LAN common page/temp pool size factors, 0 not set */
+	u32 ipa_lan_cmn_page_pool_sz_factor;
+	u32 ipa_lan_cmn_temp_pool_sz_factor;
 };
 
 /* Accessor for the driver's parsed ipa3_plat_drv_res (e.g. for debugfs). */
