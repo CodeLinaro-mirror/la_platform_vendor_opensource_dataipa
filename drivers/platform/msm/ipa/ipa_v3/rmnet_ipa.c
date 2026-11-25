@@ -8229,6 +8229,8 @@ int rmnet_ipa3_remove_stats_counters_from_backup_list(struct ipa_lan_client *lan
 	int ret = 0;
 	struct ipa3_lan_stats_cntr *entry = NULL;
 	struct ipa3_lan_stats_cntr *next = NULL;
+	struct ipa3_lan_stats *lan_client_entry = NULL;
+	struct ipa3_lan_stats *lan_client_next = NULL;
 
 	if(lan_client == NULL)
 	{
@@ -8239,7 +8241,6 @@ int rmnet_ipa3_remove_stats_counters_from_backup_list(struct ipa_lan_client *lan
 	if(list_empty(&rmnet_ipa3_ctx->msg_stats_backup_cntr_list))
 	{
 		IPAWANDBG("entry is empty\n");
-		return ret;
 	}
 	else
 	{
@@ -8252,11 +8253,28 @@ int rmnet_ipa3_remove_stats_counters_from_backup_list(struct ipa_lan_client *lan
 				list_del(&entry->link);
 				kfree(entry);
 				entry = NULL;
-				return 0;
 			}
 		}
 	}
-	IPAWANDBG("entry is not found\n");
+	if(list_empty(&rmnet_ipa3_ctx->msg_stats_list))
+	{
+		IPAWANDBG("list is empty\n");
+	}
+	else
+	{
+		list_for_each_entry_safe(lan_client_entry, lan_client_next,
+			&rmnet_ipa3_ctx->msg_stats_list, link) {
+			if (lan_client_entry && (!memcmp(lan_client_entry->backup.lan_client.mac, lan_client->mac,
+					sizeof(lan_client->mac))))
+			{
+				IPAWANDBG("entry is exist, deleting from msg_stats_list list\n");
+				list_del(&lan_client_entry->link);
+				kfree(lan_client_entry);
+				lan_client_entry = NULL;
+			}
+		}
+	}
+	IPAWANDBG("End\n");
 	return ret;
 }
 
@@ -8436,7 +8454,7 @@ int rmnet_ipa3_add_stats_counters_to_backup_list(struct ipa_lan_client *lan_clie
  * 0: Success
  * -EINVAL: Invalid args provided
  */
-int rmnet_ipa3_add_backup_lan_stats_counter(struct wan_ioctl_per_client_info *client_info, int device_type)
+int rmnet_ipa3_add_backup_lan_stats_counter(struct wan_ioctl_per_client_info *client_info, int device_type, int clint_reset)
 {
 	int ret = 0;
 	struct ipa3_lan_stats_cntr *entry = NULL;
@@ -8462,7 +8480,7 @@ int rmnet_ipa3_add_backup_lan_stats_counter(struct wan_ioctl_per_client_info *cl
 					entry->lan_stats_query.device_type, entry->lan_stats_query.client_info.mac[0],
 					entry->lan_stats_query.client_info.mac[1],
 					entry->lan_stats_query.client_info.mac[2],
-				entry->lan_stats_query.client_info.mac[3],
+					entry->lan_stats_query.client_info.mac[3],
 					entry->lan_stats_query.client_info.mac[4],
 					entry->lan_stats_query.client_info.mac[5],
 					entry->lan_stats_query.client_info.ipv4_tx_bytes,
@@ -8473,17 +8491,27 @@ int rmnet_ipa3_add_backup_lan_stats_counter(struct wan_ioctl_per_client_info *cl
 			/* compare to delete one*/
 			if ((entry) && (!memcmp(entry->lan_stats_query.client_info.mac, client_info->mac,
 				sizeof(client_info->mac))) && entry->lan_stats_query.device_type == device_type) {
-				IPAWANDBG("entry is exists so adding previous counters\n");
-				client_info->ipv4_tx_bytes += entry->lan_stats_query.client_info.ipv4_tx_bytes;
-				client_info->ipv4_rx_bytes += entry->lan_stats_query.client_info.ipv4_rx_bytes;
-				client_info->ipv6_tx_bytes += entry->lan_stats_query.client_info.ipv6_tx_bytes;
-				client_info->ipv6_rx_bytes += entry->lan_stats_query.client_info.ipv6_rx_bytes;
-				IPAWANDBG("Client_Id: %d MAC: %02x:%02x:%02x:%02x:%02x:%02x v4_tx_bytes: %lu v4_rx_bytes: %lu v6_tx_bytes: %lu v6_rx_bytes: %lu\n",
-					device_type, client_info->mac[0], client_info->mac[1],
-					client_info->mac[2], client_info->mac[3],
-					client_info->mac[4], client_info->mac[5],
-					client_info->ipv4_tx_bytes, client_info->ipv4_rx_bytes,
-					client_info->ipv6_tx_bytes, client_info->ipv6_rx_bytes);
+				if(clint_reset)
+				{
+					IPAWANDBG(" Restting the previous counters\n");
+					list_del(&entry->link);
+					kfree(entry);
+					entry = NULL;
+				}
+				else
+				{
+					IPAWANDBG("entry is exists so adding previous counters\n");
+					client_info->ipv4_tx_bytes += entry->lan_stats_query.client_info.ipv4_tx_bytes;
+					client_info->ipv4_rx_bytes += entry->lan_stats_query.client_info.ipv4_rx_bytes;
+					client_info->ipv6_tx_bytes += entry->lan_stats_query.client_info.ipv6_tx_bytes;
+					client_info->ipv6_rx_bytes += entry->lan_stats_query.client_info.ipv6_rx_bytes;
+					IPAWANDBG("Client_Id: %d MAC: %02x:%02x:%02x:%02x:%02x:%02x v4_tx_bytes: %lu v4_rx_bytes: %lu v6_tx_bytes: %lu v6_rx_bytes: %lu\n",
+						device_type, client_info->mac[0], client_info->mac[1],
+						client_info->mac[2], client_info->mac[3],
+						client_info->mac[4], client_info->mac[5],
+						client_info->ipv4_tx_bytes, client_info->ipv4_rx_bytes,
+						client_info->ipv6_tx_bytes, client_info->ipv6_rx_bytes);
+				}
 				return ret;
 			}
 		}
@@ -8923,7 +8951,7 @@ int rmnet_ipa3_query_per_client_stats(
 			(unsigned long) data->client_info[i].ipv4_rx_bytes,
 			(unsigned long) data->client_info[i].ipv6_rx_bytes);
 
-			rmnet_ipa3_add_backup_lan_stats_counter(&data->client_info[i], data->device_type);
+			rmnet_ipa3_add_backup_lan_stats_counter(&data->client_info[i], data->device_type, data->reset_stats);
 
 			IPAWANDBG("After adding previous counters stats: tx_b_v4(%lu)v6(%lu)rx_b_v4(%lu) v6(%lu)\n",
 			(unsigned long) data->client_info[i].ipv4_tx_bytes,
@@ -9381,7 +9409,7 @@ int rmnet_ipa3_query_per_client_stats_v2(
 				data->client_info[stats_idx].ipv4_tx_bytes,
 				data->client_info[stats_idx].ipv4_rx_bytes);
 
-		rmnet_ipa3_add_backup_lan_stats_counter(&data->client_info[stats_idx], data->device_type);
+		rmnet_ipa3_add_backup_lan_stats_counter(&data->client_info[stats_idx], data->device_type, data->reset_stats);
 
 		IPAWANDBG("After adding previous counters stats Client ipv4_tx_bytes = %llu, ipv4_rx_bytes = %llu\n",
 				data->client_info[stats_idx].ipv4_tx_bytes,
