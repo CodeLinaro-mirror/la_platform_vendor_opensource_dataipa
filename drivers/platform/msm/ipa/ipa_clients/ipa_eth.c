@@ -3052,7 +3052,10 @@ int ipa_eth_offload_tx_dp(struct ipa_eth_client_pipe_info *pipe,
 
 		/*
 		 * segment_size/gso_size = L4 payload per HW segment (excludes
-		 * IP/transport headers), set per-protocol below. gso_size also
+		 * IP/transport headers), set per-protocol below. A GSO skb
+		 * keeps its own gso_size (capped at mtu - delta) so UDP datagram
+		 * boundaries and the TCP MSS survive forwarding; non-GSO skbs
+		 * use mtu - delta. gso_size also
 		 * forces ipa_tx_dp() onto the GSO path for HW checksum offload
 		 * even on small frames. additional_hdr_size is the delta over
 		 * a plain Ethernet header to reach the IP header (0/4/8),
@@ -3079,11 +3082,14 @@ int ipa_eth_offload_tx_dp(struct ipa_eth_client_pipe_info *pipe,
 				u16 delta = ETH_IPV4_IS_TCP(iph) ?
 					ETH_ULSO_IPV4_DELTA :
 					ETH_ULSO_IPV4_UDP_DELTA;
+				u16 seg_size = skb_is_gso(skb) ?
+					min_t(u16, orig_gso_size, mtu - delta) :
+					mtu - delta;
 
 				ip_dgram_len = ntohs(iph->tot_len);
-				qmap_hdr.segment_size = htons(mtu - delta);
+				qmap_hdr.segment_size = htons(seg_size);
 				skb = qmap_encapsulate_skb(skb, &qmap_hdr);
-				skb_shinfo(skb)->gso_size = mtu - delta;
+				skb_shinfo(skb)->gso_size = seg_size;
 			}
 		} else if (l3_proto == htons(ETH_P_IPV6)) {
 			unsigned int frag_off = 0;
@@ -3096,12 +3102,15 @@ int ipa_eth_offload_tx_dp(struct ipa_eth_client_pipe_info *pipe,
 				u16 delta = ETH_IPV6_IS_TCP(iph) ?
 					ETH_ULSO_IPV6_DELTA :
 					ETH_ULSO_IPV6_UDP_DELTA;
+				u16 seg_size = skb_is_gso(skb) ?
+					min_t(u16, orig_gso_size, mtu - delta) :
+					mtu - delta;
 
 				ip_dgram_len = ntohs(ipv6_hdr(skb)->payload_len) +
 					sizeof(struct ipv6hdr);
-				qmap_hdr.segment_size = htons(mtu - delta);
+				qmap_hdr.segment_size = htons(seg_size);
 				skb = qmap_encapsulate_skb(skb, &qmap_hdr);
-				skb_shinfo(skb)->gso_size = mtu - delta;
+				skb_shinfo(skb)->gso_size = seg_size;
 			}
 		}
 
