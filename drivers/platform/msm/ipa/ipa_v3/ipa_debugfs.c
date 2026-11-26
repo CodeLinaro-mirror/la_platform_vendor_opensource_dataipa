@@ -1300,10 +1300,10 @@ static int ipa3_read_rt(struct seq_file *seq, void *v)
 					entry->rule.attrib.attrib_mask,
 					(entry->hdr && entry->hdr->in_apps_headers_ext));
 			}
-			IPA_DUMP_DBG_FILE(seq, "rule_id:%u max_prio:%u prio:%u \n"
+			IPA_DUMP_DBG_FILE(seq, "rule_id:%u max_prio:%u prio:%u hdl:%u \n"
 				"enable_stats:%u counter_id:%u \n"
 				"hashable:%u retain_hdr:%u \n",
-				entry->rule_id, entry->rule.max_prio, entry->prio,
+				entry->rule_id, entry->rule.max_prio, entry->prio, entry->id,
 				entry->rule.enable_stats,
 				entry->rule.cnt_idx,
 				entry->rule.hashable,
@@ -1623,10 +1623,10 @@ static int ipa3_read_flt(struct seq_file *seq, void *v)
 				bitmap = entry->rule.attrib.attrib_mask;
 				eq = false;
 			}
-			IPA_DUMP_DBG_FILE(seq, "ep_idx:%d rule_idx:%d act:%d rt_tbl_idx:%d \n"
+			IPA_DUMP_DBG_FILE(seq, "ep_idx:%d rule_idx:%d act:%d rt_tbl_idx:%d hdl:%u \n"
 				"attrib_mask:%08x retain_hdr:%d eq:%d \n"
 				"hashable:%u rule_id:%u max_prio:%u prio:%u \n",
-				j, i, entry->rule.action, rt_tbl_idx,
+				j, i, entry->rule.action, rt_tbl_idx, entry->id,
 				bitmap, entry->rule.retain_hdr, eq,
 				entry->rule.hashable, entry->rule_id,
 				entry->rule.max_prio, entry->prio);
