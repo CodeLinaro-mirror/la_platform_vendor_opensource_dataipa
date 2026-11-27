@@ -98,6 +98,19 @@ LINUXINCLUDE    += -include $(srctree)/../../../dataipa/config/dataipa_debug.h
 endif
 endif
 
+#APQS-LE
+ifeq ($(CONFIG_ARCH_SUN),y)
+ifeq ($(CONFIG_SUN_IPA_LE),y)
+DATAIPADRVTOP = $(srctree)/../../../dataipa/drivers/platform/msm
+LINUXINCLUDE    += -include $(srctree)/../../../dataipa/config/dataipa_le.h
+include $(srctree)/../../../dataipa/config/dataipa_GKI_le.conf
+#ifeq ($(CONFIG_LOCALVERSION), "-perf")
+include $(srctree)/../../../dataipa/config/dataipa_GKI_consolidate.conf
+LINUXINCLUDE    += -include $(srctree)/../../../dataipa/config/dataipa_debug.h
+#endif
+endif
+endif
+
 ifeq ($(CONFIG_ARCH_SA410M), y)
 DATAIPADRVTOP = $(srctree)/../../../dataipa/drivers/platform/msm
 LINUXINCLUDE    += -include $(srctree)/../../../dataipa/config/auto_dataipa.h
