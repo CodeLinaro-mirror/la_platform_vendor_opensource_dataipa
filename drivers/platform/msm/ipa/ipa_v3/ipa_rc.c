@@ -801,13 +801,25 @@ int is_wlan_flt_rule_ordered(int pipe_num, struct ipa3_flt_tbl *tbl, enum ipa_ip
 void ipa_rc_detect_flt_order(struct ipa_rc_health_monitor *ipa_state_info, enum ipa_ip_type ip)
 {
 	int i, res;
+	u32 max_pipes;
 	struct ipa3_flt_tbl *tbl = NULL;
 	enum ipa_rc_state_err status = IPA_HEALTH_OK;
 	enum ipa_client_type client;
 
 	mutex_lock(&ipa3_ctx->lock);
 
-	for (i = 0; i < IPA_MAX_FLT_TBLS; i++) {
+	/*
+	 * IPA_MAX_FLT_TBLS is sized for the largest IPA variant (IPA7).
+	 * Cap at this target's actual pipe count so we don't repeatedly
+	 * ask ipa_is_ep_support_flt() about pipes that don't exist on
+	 * this HW version - every poll cycle would otherwise log a
+	 * "Bad pipe index" error for each nonexistent pipe.
+	 */
+	max_pipes = ipa3_get_max_num_pipes();
+	if (max_pipes > IPA_MAX_FLT_TBLS)
+		max_pipes = IPA_MAX_FLT_TBLS;
+
+	for (i = 0; i < max_pipes; i++) {
 		if (!ipa_is_ep_support_flt(i))
 			continue;
 
