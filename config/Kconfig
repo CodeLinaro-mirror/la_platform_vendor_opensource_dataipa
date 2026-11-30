@@ -74,6 +74,15 @@ config IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539
         help
           Long description of export IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539
 
+config IPA_HOLB_TIMER_WA_QCTDD14134050
+	bool "IPA HOLB timer programming-order workaround"
+        help
+	  Clear the HOLB timer before disabling HOLB on APPS-controlled
+	  producers on IPA7 and later to avoid the TX stall described in
+	  QCTDD14134050. These are IPA consumer endpoints driven by APPS.
+	  Keep the timer zero after disabling HOLB. Program a requested timer
+	  only after HOLB is enabled.
+
 config ECM_IPA
         tristate "Short description of export CONFIG_ECM_IPA"
         help
