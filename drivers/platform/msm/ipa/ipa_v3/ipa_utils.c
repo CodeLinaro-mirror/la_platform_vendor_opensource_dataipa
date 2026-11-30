@@ -14162,9 +14162,16 @@ int ipa3_is_spcl_iface(enum ipa_vlan_ifaces iface, bool *res)
 		return -ENODEV;
 	}
 
-	*res = ipa3_ctx->spcl_iface[iface] && ipa3_ctx->is_dual_wkk_config;
+	*res = ((ipa3_ctx->spcl_iface[iface] && ipa3_ctx->is_dual_wkk_config) ||
+			(ipa3_ctx->ipa_config_pppoe_mode != IPA_PPPOE_DISABLED));
 
-	IPADBG("Eth Iface %d ezmesh mode: %d, special iface: %d \n", iface, *res, ipa3_ctx->spcl_iface[iface]);
+	if (ipa3_ctx->ipa_config_pppoe_mode != IPA_PPPOE_DISABLED) {
+		IPADBG("Eth Iface %d pppoe mode: %d, special iface: %d \n",
+				iface, *res, ipa3_ctx->spcl_iface[iface]);
+	} else {
+		IPADBG("Eth Iface %d ezmesh mode: %d, special iface: %d \n",
+				iface, *res, ipa3_ctx->spcl_iface[iface]);
+	}
 	return 0;
 }
 EXPORT_SYMBOL(ipa3_is_spcl_iface);
@@ -18256,4 +18263,3 @@ int ipa3_configure_uplink_ep_status(int ep_idx)
 
 	return 0;
 }
-
