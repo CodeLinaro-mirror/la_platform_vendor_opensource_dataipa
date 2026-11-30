@@ -1125,7 +1125,10 @@ static int __ipa_validate_flt_rule(const struct ipa_flt_rule_i *rule,
 
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5) {
 		if (rule->enable_stats && rule->cnt_idx) {
-			if (!ipahal_is_rule_cnt_id_valid(rule->cnt_idx)) {
+			if ((ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0 &&
+				!ipa3_ctx->ipa_config_is_auto)
+				? !ipahal_is_rule_cnt_id_valid_v2(rule->cnt_idx)
+				: !ipahal_is_rule_cnt_id_valid(rule->cnt_idx)) {
 				IPAERR_RL(
 					"invalid cnt_idx %hhu out of range\n",
 					rule->cnt_idx);
@@ -2290,6 +2293,7 @@ void ipa3_install_dflt_flt_rules(u32 ipa_ep_idx)
 	mutex_lock(&ipa3_ctx->lock);
 	tbl = &ipa3_ctx->flt_tbl[ipa_ep_idx][IPA_IP_v4];
 	rule.action = IPA_PASS_TO_EXCEPTION;
+	rule.max_prio = 255;
 	__ipa_add_flt_rule(tbl, IPA_IP_v4, &rule, true,
 			&ep->dflt_flt4_rule_hdl, false);
 	ipa3_ctx->ctrl->ipa3_commit_flt(IPA_IP_v4);
@@ -2297,6 +2301,7 @@ void ipa3_install_dflt_flt_rules(u32 ipa_ep_idx)
 
 	tbl = &ipa3_ctx->flt_tbl[ipa_ep_idx][IPA_IP_v6];
 	rule.action = IPA_PASS_TO_EXCEPTION;
+	rule.max_prio = 255;
 	__ipa_add_flt_rule(tbl, IPA_IP_v6, &rule, true,
 			&ep->dflt_flt6_rule_hdl, false);
 	ipa3_ctx->ctrl->ipa3_commit_flt(IPA_IP_v6);
