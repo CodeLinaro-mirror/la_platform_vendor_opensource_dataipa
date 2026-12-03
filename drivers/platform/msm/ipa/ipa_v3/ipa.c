@@ -11637,7 +11637,7 @@ static struct notifier_block qcom_va_md_ipa_notif_blk = {
 static int ipa3_debug_log_alloc_flt(u32 new_size, struct ipa_flt_snapshot **out)
 {
 	*out = new_size ?
-		kcalloc(new_size, sizeof(**out), GFP_KERNEL) : NULL;
+		kvzalloc(new_size * sizeof(**out), GFP_KERNEL) : NULL;
 	if (new_size && !*out)
 		return -ENOMEM;
 	return 0;
@@ -11659,7 +11659,7 @@ static void ipa3_debug_log_commit_flt(struct ipa_debug_ctx *dbg,
 
 		for (k = 0; k < skip; k++) {
 			for (ep = 0; ep < ipa3_ctx->ipa_num_pipes; ep++) {
-				kfree(dbg->flt_snaps[src].ep_flt_data[ip][ep].rules);
+				kvfree(dbg->flt_snaps[src].ep_flt_data[ip][ep].rules);
 				dbg->flt_snaps[src].ep_flt_data[ip][ep].rules = NULL;
 			}
 			src = (src + 1) % old_size;
@@ -11679,14 +11679,14 @@ static void ipa3_debug_log_commit_flt(struct ipa_debug_ctx *dbg,
 			dbg->curr_v6_flt_idx = new_size ? (keep % new_size) : 0;
 	}
 
-	kfree(dbg->flt_snaps);
+	kvfree(dbg->flt_snaps);
 	dbg->flt_snaps = new_arr;
 }
 
 static int ipa3_debug_log_alloc_rt(u32 new_size, struct ipa_rt_snapshot **out)
 {
 	*out = new_size ?
-		kcalloc(new_size, sizeof(**out), GFP_KERNEL) : NULL;
+		kvzalloc(new_size * sizeof(**out), GFP_KERNEL) : NULL;
 	if (new_size && !*out)
 		return -ENOMEM;
 	return 0;
@@ -11712,8 +11712,8 @@ static void ipa3_debug_log_commit_rt(struct ipa_debug_ctx *dbg,
 				dbg->rt_snaps[src].v6_count;
 			if (dbg->rt_snaps[src].tbl_rt_data[ip]) {
 				for (j = 0; j < tbl_count; j++)
-					kfree(dbg->rt_snaps[src].tbl_rt_data[ip][j].rules);
-				kfree(dbg->rt_snaps[src].tbl_rt_data[ip]);
+					kvfree(dbg->rt_snaps[src].tbl_rt_data[ip][j].rules);
+				kvfree(dbg->rt_snaps[src].tbl_rt_data[ip]);
 				dbg->rt_snaps[src].tbl_rt_data[ip] = NULL;
 			}
 			src = (src + 1) % old_size;
@@ -11735,14 +11735,14 @@ static void ipa3_debug_log_commit_rt(struct ipa_debug_ctx *dbg,
 			dbg->curr_v6_rt_idx = new_size ? (keep % new_size) : 0;
 	}
 
-	kfree(dbg->rt_snaps);
+	kvfree(dbg->rt_snaps);
 	dbg->rt_snaps = new_arr;
 }
 
 static int ipa3_debug_log_alloc_hdr(u32 new_size, struct ipa_hdr_snapshot **out)
 {
 	*out = new_size ?
-		kcalloc(new_size, sizeof(**out), GFP_KERNEL) : NULL;
+		kvzalloc(new_size * sizeof(**out), GFP_KERNEL) : NULL;
 	if (new_size && !*out)
 		return -ENOMEM;
 	return 0;
@@ -11760,7 +11760,7 @@ static void ipa3_debug_log_commit_hdr(struct ipa_debug_ctx *dbg,
 
 	for (k = 0; k < skip; k++) {
 		for (loc = HDR_TBL_LCL; loc < HDR_TBLS_TOTAL; loc++) {
-			kfree(dbg->hdr_snaps[src].tbl_hdr_data[loc].entries);
+			kvfree(dbg->hdr_snaps[src].tbl_hdr_data[loc].entries);
 			dbg->hdr_snaps[src].tbl_hdr_data[loc].entries = NULL;
 		}
 		src = (src + 1) % old_size;
@@ -11771,7 +11771,7 @@ static void ipa3_debug_log_commit_hdr(struct ipa_debug_ctx *dbg,
 		src = (src + 1) % old_size;
 	}
 
-	kfree(dbg->hdr_snaps);
+	kvfree(dbg->hdr_snaps);
 	dbg->hdr_snaps = new_arr;
 	dbg->curr_hdr_idx = new_size ? (keep % new_size) : 0;
 }
@@ -11780,7 +11780,7 @@ static int ipa3_debug_log_alloc_proc_ctx_hdr(u32 new_size,
 	struct ipa_proc_ctx_hdr_snapshot **out)
 {
 	*out = new_size ?
-		kcalloc(new_size, sizeof(**out), GFP_KERNEL) : NULL;
+		kvzalloc(new_size * sizeof(**out), GFP_KERNEL) : NULL;
 	if (new_size && !*out)
 		return -ENOMEM;
 	return 0;
@@ -11798,7 +11798,7 @@ static void ipa3_debug_log_commit_proc_ctx_hdr(struct ipa_debug_ctx *dbg,
 
 	for (k = 0; k < skip; k++) {
 		for (loc = HPC_TBL_LCL; loc < HPC_TBLS_TOTAL; loc++) {
-			kfree(dbg->proc_ctx_hdr_snaps[src].tbl_proc_ctx_hdr_data[loc].entries);
+			kvfree(dbg->proc_ctx_hdr_snaps[src].tbl_proc_ctx_hdr_data[loc].entries);
 			dbg->proc_ctx_hdr_snaps[src].tbl_proc_ctx_hdr_data[loc].entries = NULL;
 		}
 		src = (src + 1) % old_size;
@@ -11809,7 +11809,7 @@ static void ipa3_debug_log_commit_proc_ctx_hdr(struct ipa_debug_ctx *dbg,
 		src = (src + 1) % old_size;
 	}
 
-	kfree(dbg->proc_ctx_hdr_snaps);
+	kvfree(dbg->proc_ctx_hdr_snaps);
 	dbg->proc_ctx_hdr_snaps = new_arr;
 	dbg->curr_proc_ctx_hdr_idx = new_size ? (keep % new_size) : 0;
 }
@@ -11817,7 +11817,7 @@ static void ipa3_debug_log_commit_proc_ctx_hdr(struct ipa_debug_ctx *dbg,
 static int ipa3_debug_log_alloc_nat(u32 new_size, struct ipa_nat_snapshot **out)
 {
 	*out = new_size ?
-		kcalloc(new_size, sizeof(**out), GFP_KERNEL) : NULL;
+		kvzalloc(new_size * sizeof(**out), GFP_KERNEL) : NULL;
 	if (new_size && !*out)
 		return -ENOMEM;
 	return 0;
@@ -11833,7 +11833,7 @@ static void ipa3_debug_log_commit_nat(struct ipa_debug_ctx *dbg,
 	src = dbg->curr_nat_idx;
 
 	for (k = 0; k < skip; k++) {
-		kfree(dbg->nat_snaps[src].tbl_nat_data.entries);
+		kvfree(dbg->nat_snaps[src].tbl_nat_data.entries);
 		src = (src + 1) % old_size;
 	}
 
@@ -11842,7 +11842,7 @@ static void ipa3_debug_log_commit_nat(struct ipa_debug_ctx *dbg,
 		src = (src + 1) % old_size;
 	}
 
-	kfree(dbg->nat_snaps);
+	kvfree(dbg->nat_snaps);
 	dbg->nat_snaps = new_arr;
 	dbg->curr_nat_idx = new_size ? (keep % new_size) : 0;
 }
@@ -11851,7 +11851,7 @@ static int ipa3_debug_log_alloc_rc_chan(u32 new_size,
 	struct ipa_rc_chan_snapshot **out)
 {
 	*out = new_size ?
-		kcalloc(new_size, sizeof(**out), GFP_KERNEL) : NULL;
+		kvzalloc(new_size * sizeof(**out), GFP_KERNEL) : NULL;
 	if (new_size && !*out)
 		return -ENOMEM;
 	return 0;
@@ -11871,7 +11871,7 @@ static void ipa3_debug_log_commit_rc_chan(struct ipa_debug_ctx *dbg,
 		src = (src + 1) % old_size;
 	}
 
-	kfree(dbg->rc_chan_snaps);
+	kvfree(dbg->rc_chan_snaps);
 	dbg->rc_chan_snaps = new_arr;
 	dbg->curr_rc_chan_idx = new_size ? (keep % new_size) : 0;
 }
@@ -11922,12 +11922,12 @@ int ipa3_debug_log_resize(u32 new_size)
 		IPAERR(
 			"failed to allocate %u debug_log snapshots, keeping existing %u intact\n",
 			new_size, old_size);
-		kfree(flt_new);
-		kfree(rt_new);
-		kfree(hdr_new);
-		kfree(proc_ctx_hdr_new);
-		kfree(nat_new);
-		kfree(rc_chan_new);
+		kvfree(flt_new);
+		kvfree(rt_new);
+		kvfree(hdr_new);
+		kvfree(proc_ctx_hdr_new);
+		kvfree(nat_new);
+		kvfree(rc_chan_new);
 		mutex_unlock(&dbg->snap_lock);
 		return ret;
 	}

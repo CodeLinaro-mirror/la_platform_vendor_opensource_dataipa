@@ -2194,7 +2194,7 @@ void ipa3_save_nat_snapshot(void)
 	if (!max_entries)
 		goto unlock;
 
-	new_entries = kcalloc(max_entries, entry_size, GFP_KERNEL);
+	new_entries = kvzalloc(max_entries * entry_size, GFP_KERNEL);
 	if (!new_entries) {
 		IPADBG("Failed to alloc memory for nat snapshot, keeping previous capture\n");
 		goto unlock;
@@ -2203,7 +2203,7 @@ void ipa3_save_nat_snapshot(void)
 	snap = &dbg->nat_snaps[dbg->curr_nat_idx];
 	data = &snap->tbl_nat_data;
 
-	kfree(data->entries);
+	kvfree(data->entries);
 	data->entries = new_entries;
 	data->entry_size = entry_size;
 	data->count = 0;

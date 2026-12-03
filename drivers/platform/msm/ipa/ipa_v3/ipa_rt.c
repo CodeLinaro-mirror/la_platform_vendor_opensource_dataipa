@@ -1953,8 +1953,8 @@ static void ipa3_free_rt_snapshot_data(struct ipa_rt_snapshot *snap,
 	if (snap->tbl_rt_data[ip]) {
 		count = (ip == IPA_IP_v4) ? snap->v4_count : snap->v6_count;
 		for (j = 0; j < count; j++)
-			kfree(snap->tbl_rt_data[ip][j].rules);
-		kfree(snap->tbl_rt_data[ip]);
+			kvfree(snap->tbl_rt_data[ip][j].rules);
+		kvfree(snap->tbl_rt_data[ip]);
 		snap->tbl_rt_data[ip] = NULL;
 	}
 
@@ -2007,7 +2007,7 @@ void ipa3_save_rt_snapshot(enum ipa_ip_type ip)
 		goto record;
 	}
 
-	new_rt_tbl_data = kcalloc(num_tbls, sizeof(struct ipa_tbl_rt_data), GFP_KERNEL);
+	new_rt_tbl_data = kvzalloc(num_tbls * sizeof(struct ipa_tbl_rt_data), GFP_KERNEL);
 	if (!new_rt_tbl_data) {
 		IPAERR("Failed to alloc memory for rt tbl snapshot\n");
 		goto unlock;  /* Keep old data intact */
@@ -2027,7 +2027,7 @@ void ipa3_save_rt_snapshot(enum ipa_ip_type ip)
 		if (!num_rules)
 			continue;
 
-		data->rules = kcalloc(num_rules, sizeof(struct ipa3_rt_entry), GFP_KERNEL);
+		data->rules = kvzalloc(num_rules * sizeof(struct ipa3_rt_entry), GFP_KERNEL);
 		if (!data->rules) {
 			IPADBG("Failed to alloc rules for rt table %s snapshot, dropping table from capture\n",
 				tbl->name);
