@@ -944,7 +944,7 @@ static int ipa3_read_hdr(struct seq_file *seq, void *v)
 {
 	int nbytes = 0;
 	int i = 0;
-	struct ipa3_hdr_entry *entry;
+	struct ipa3_hdr_entry *entry = NULL;
 	enum hdr_tbl_storage hdr_tbl;
 	struct ipa_hdr_offset_entry *offset_entry;
 	unsigned int offset_count;
@@ -1314,9 +1314,9 @@ static int ipa3_open_dbg(struct inode *inode, struct file *file)
 static int ipa3_read_rt(struct seq_file *seq, void *v)
 {
 	int i = 0;
-	struct ipa3_rt_tbl *tbl;
-	struct ipa3_rt_entry *entry;
-	struct ipa3_rt_tbl_set *set;
+	struct ipa3_rt_tbl *tbl = NULL;
+	struct ipa3_rt_entry *entry = NULL;
+	struct ipa3_rt_tbl_set *set = NULL;
 	enum ipa_ip_type ip = (enum ipa_ip_type)seq->private;
 	u32 ofst;
 	u32 ofst_words;
@@ -1335,87 +1335,100 @@ static int ipa3_read_rt(struct seq_file *seq, void *v)
 		IPA_DUMP_DBG_FILE_PUTS(seq, "Non-Hashable table resides on local memory\n");
 	else
 		IPA_DUMP_DBG_FILE_PUTS(seq, "Non-Hashable table resides on system (ddr) memory\n");
+	if(list_empty(&set->head_rt_tbl_list))
+	{
+		IPAERR("Rt table list is empty\n");
+	}
+	else
+	{
+		list_for_each_entry(tbl, &set->head_rt_tbl_list, link) {
+			i = 0;
+			if(list_empty(&tbl->head_rt_rule_list))
+			{
+				IPAERR("Rt rule list is empty\n");
+			}
+			else
+			{
+				list_for_each_entry(entry, &tbl->head_rt_rule_list, link) {
+					IPA_DUMP_DBG_FILE(seq, "tbl_idx:%d tbl_name:%s tbl_ref:%u \n",
+						entry->tbl->idx, entry->tbl->name,
+						entry->tbl->ref_cnt);
+					if (entry->proc_ctx &&
+						(!ipa3_check_idr_if_freed(entry->proc_ctx))) {
+						ofst = entry->proc_ctx->offset_entry->offset;
+						is_lcl = entry->proc_ctx->is_lcl;
+						ofst_words = is_lcl ?
+							(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_LCL].start_offset) >> 5 :
+							(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_SYS].start_offset) >> 5;
+						IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n"
+							"proc_ctx[32B]:%u attrib_mask:%08x \n",
+							i, entry->rule.dst,
+							(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
+							ipa_get_ep_mapping(entry->rule.dst),
+							is_lcl,
+							ofst_words,
+							entry->rule.attrib.attrib_mask);
+						if (entry->proc_ctx->type == IPA_HDR_PROC_MARK_DSCP)
+							IPA_DUMP_DBG_FILE(seq,
+								"dscp_mark:{valid:%u val:%u} (egress rewrite) ",
+								entry->proc_ctx->pdn_dscp_params.valid,
+								entry->proc_ctx->pdn_dscp_params.dscp_val);
+					} else {
+						if (entry->hdr && !entry->hdr->is_hdr_proc_ctx)
+						{
+							ofst = entry->hdr->offset_entry->offset;
+						}
+						else
+						{
+							ofst = 0;
+						}
+						IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n",
+							i, entry->rule.dst,
+							(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
+							ipa_get_ep_mapping(entry->rule.dst),
+							!(entry->hdr && entry->hdr->is_lcl));
+						if(entry->hdr && entry->hdr->is_hdr_proc_ctx)
+							IPA_DUMP_DBG_FILE(seq, "phys_base=0x%pa attrib_mask:%08x hdr_in_ext %u \n",
+							&entry->hdr->phys_base,
+							entry->rule.attrib.attrib_mask,
+							(entry->hdr->is_hdr_proc_ctx));
 
-	list_for_each_entry(tbl, &set->head_rt_tbl_list, link) {
-		i = 0;
-		list_for_each_entry(entry, &tbl->head_rt_rule_list, link) {
-			IPA_DUMP_DBG_FILE(seq, "tbl_idx:%d tbl_name:%s tbl_ref:%u \n",
-				entry->tbl->idx, entry->tbl->name,
-				entry->tbl->ref_cnt);
-			if (entry->proc_ctx &&
-				(!ipa3_check_idr_if_freed(entry->proc_ctx))) {
-				ofst = entry->proc_ctx->offset_entry->offset;
-				is_lcl = entry->proc_ctx->is_lcl;
-				ofst_words = is_lcl ?
-					(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_LCL].start_offset) >> 5 :
-					(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_SYS].start_offset) >> 5;
-				IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n"
-					"proc_ctx[32B]:%u attrib_mask:%08x \n",
-					i, entry->rule.dst,
-					(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
-					ipa_get_ep_mapping(entry->rule.dst),
-					is_lcl,
-					ofst_words,
-					entry->rule.attrib.attrib_mask);
-				if (entry->proc_ctx->type == IPA_HDR_PROC_MARK_DSCP)
-					IPA_DUMP_DBG_FILE(seq,
-						"dscp_mark:{valid:%u val:%u} (egress rewrite) ",
-						entry->proc_ctx->pdn_dscp_params.valid,
-						entry->proc_ctx->pdn_dscp_params.dscp_val);
-			} else {
-				if (entry->hdr && !entry->hdr->is_hdr_proc_ctx)
-				{
-					ofst = entry->hdr->offset_entry->offset;
+						else
+
+						IPA_DUMP_DBG_FILE(seq, "hdr_ofst[words]:%u attrib_mask:%08x hdr_in_ext %u \n",
+							ofst >> 2,
+							entry->rule.attrib.attrib_mask,
+							(entry->hdr && entry->hdr->in_apps_headers_ext));
+					}
+					IPA_DUMP_DBG_FILE(seq, "rule_id:%u max_prio:%u prio:%u cat:%u sub_cat:%u \n"
+						"enable_stats:%u counter_id:%u \n"
+						"hashable:%u retain_hdr:%u \n",
+						entry->rule_id, entry->rule.max_prio, entry->prio,
+						entry->cat, entry->sub_cat,
+						entry->rule.enable_stats,
+						entry->cnt_idx,
+						entry->rule.hashable,
+						entry->rule.retain_hdr);
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
+						IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod: %u \n",
+							entry->rule.close_aggr_irq_mod);
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
+						IPA_DUMP_DBG_FILE(seq, "ttl_update: %u \n", entry->rule.ttl_update);
+						IPA_DUMP_DBG_FILE(seq, "qos_class: %u \n", entry->rule.qos_class);
+						IPA_DUMP_DBG_FILE(seq, "skip_ingress: %u \n", entry->rule.skip_ingress);
+					}
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
+						IPA_DUMP_DBG_FILE(seq, "esp_after_udp: %u \n", entry->rule.esp_after_udp);
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+						IPA_DUMP_DBG_FILE(seq, "hpc_fetch_len: %u \n", entry->rule.hpc_fetch_len);
+						IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
+					}
+
+					IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
+					ipa3_attrib_dump(&entry->rule.attrib, ip, seq);
+					i++;
 				}
-				else
-				{
-					ofst = 0;
-				}
-				IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n",
-					i, entry->rule.dst,
-					(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
-					ipa_get_ep_mapping(entry->rule.dst),
-					!(entry->hdr && entry->hdr->is_lcl));
-				if(entry->hdr && entry->hdr->is_hdr_proc_ctx)
-					IPA_DUMP_DBG_FILE(seq, "phys_base=0x%pa attrib_mask:%08x hdr_in_ext %u \n",
-					&entry->hdr->phys_base,
-					entry->rule.attrib.attrib_mask,
-					(entry->hdr->is_hdr_proc_ctx));
-
-				else
-
-				IPA_DUMP_DBG_FILE(seq, "hdr_ofst[words]:%u attrib_mask:%08x hdr_in_ext %u \n",
-					ofst >> 2,
-					entry->rule.attrib.attrib_mask,
-					(entry->hdr && entry->hdr->in_apps_headers_ext));
 			}
-			IPA_DUMP_DBG_FILE(seq, "rule_id:%u max_prio:%u prio:%u cat:%u sub_cat:%u \n"
-				"enable_stats:%u counter_id:%u \n"
-				"hashable:%u retain_hdr:%u \n",
-				entry->rule_id, entry->rule.max_prio, entry->prio,
-				entry->cat, entry->sub_cat,
-				entry->rule.enable_stats,
-				entry->cnt_idx,
-				entry->rule.hashable,
-				entry->rule.retain_hdr);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
-				IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod: %u \n",
-					entry->rule.close_aggr_irq_mod);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
-				IPA_DUMP_DBG_FILE(seq, "ttl_update: %u \n", entry->rule.ttl_update);
-				IPA_DUMP_DBG_FILE(seq, "qos_class: %u \n", entry->rule.qos_class);
-				IPA_DUMP_DBG_FILE(seq, "skip_ingress: %u \n", entry->rule.skip_ingress);
-			}
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
-				IPA_DUMP_DBG_FILE(seq, "esp_after_udp: %u \n", entry->rule.esp_after_udp);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
-				IPA_DUMP_DBG_FILE(seq, "hpc_fetch_len: %u \n", entry->rule.hpc_fetch_len);
-				IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
-			}
-
-			IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
-			ipa3_attrib_dump(&entry->rule.attrib, ip, seq);
-			i++;
 		}
 	}
 	IPA_DUMP_DBG_FILE_PUTS(seq, "==== Routing Tables End ====\n");
@@ -1591,8 +1604,8 @@ static int ipa3_rt_hw_open(struct inode *inode, struct file *file)
  */
 static int ipa3_read_proc_ctx(struct seq_file *seq, void *v)
 {
-	struct ipa3_hdr_proc_ctx_tbl *tbl;
-	struct ipa3_hdr_proc_ctx_entry *entry;
+	struct ipa3_hdr_proc_ctx_tbl *tbl = NULL;
+	struct ipa3_hdr_proc_ctx_entry *entry = NULL;
 	u32 ofst_words;
 	enum hpc_tbl_storage hpc_tbl;
 	int res = 0;
@@ -1606,70 +1619,77 @@ static int ipa3_read_proc_ctx(struct seq_file *seq, void *v)
 		else
 			IPA_DUMP_DBG_FILE_PUTS(seq, "Table resides on system(ddr) memory\n");
 
-		list_for_each_entry(entry, &tbl->head_proc_ctx_entry_list, link) {
-			ofst_words = (entry->offset_entry->offset +
-				ipa3_ctx->hdr_proc_ctx_tbl[hpc_tbl].start_offset)
-				>> 5;
-			IPA_DUMP_DBG_FILE(seq, "id:%u hdr_proc_type:%s proc_ctx[32B]:%u",
-				entry->id,
-				ipa3_hdr_proc_type_name[entry->type],
-				ofst_words);
-			if (entry->type >= IPA_HDR_PROC_IPSEC_ENCAP &&
-				entry->type <= IPA_HDR_PROC_IPSEC_DECAP_NXT_RND) {
-				IPA_DUMP_DBG_FILE(seq, "\naction:%u\n"
-					"sa_idx:%u\n"
-					"flt_tbl_id:%u\n"
-					"input_ip_version:%u\n"
-					"output_ip_version:%u\n"
-					"retain_l2_header:%u\n",
-					entry->ipsec_params.action,
-					entry->ipsec_params.sa_idx,
-					entry->ipsec_params.flt_tbl_id,
-					entry->ipsec_params.pre_params.encap.input_ip_version,
-					entry->ipsec_params.pre_params.encap.output_ip_version,
-					entry->ipsec_params.pre_params.encap.retain_l2_header);
-			} else if (entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX ||
-				entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX_DST) {
-				IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
-					"output_ethhdr_negative_offset:%u\n"
-					"output_dscp_pcp_update:%u\n",
-					entry->generic_params.input_ethhdr_negative_offset,
-					entry->generic_params.output_ethhdr_negative_offset,
-					entry->generic_params.output_dscp_pcp_update);
-			} else if (entry->type ==  IPA_HDR_PROC_WWAN_TO_ETHII_EX) {
-				IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
-					"output_ethhdr_negative_offset:%u\n"
-					"output_dscp_pcp_update:%u\n"
-					"input_ethhdr_valid:%u\n",
-					entry->generic_params_v2.input_ethhdr_negative_offset,
-					entry->generic_params_v2.output_ethhdr_negative_offset,
-					entry->generic_params_v2.output_dscp_pcp_update,
-					entry->generic_params_v2.input_ethhdr_valid);
-			} else if (entry->type ==  IPA_HDR_PROC_MARK_DSCP) {
-				IPA_DUMP_DBG_FILE(seq, "input_valid:%u\n"
-				"input_dscp_val:%u\n",
-				entry->pdn_dscp_params.valid,
-				entry->pdn_dscp_params.dscp_val);
-			}
-			if (entry->is_cookie_valid)
-				IPA_DUMP_DBG_FILE(seq, "sw_prod_cookie_valid:1\n"
-				"sw_cookie_low:0x%x\n"
-				"sw_cookie_high:0x%x\n"
-				"dscp:%u\n"
-				"dscp_valid:%u\n",
-				entry->cookie_params.sw_cookie_low,
-				entry->cookie_params.sw_cookie_high,
-				entry->cookie_params.dscp,
-				entry->cookie_params.dscp_valid);
-			if (entry->hdr) {
-				if (entry->hdr->is_hdr_proc_ctx) {
-					IPA_DUMP_DBG_FILE(seq, "hdr_phys_base:0x%pa\n",
-						&entry->hdr->phys_base);
+		if(list_empty(&tbl->head_proc_ctx_entry_list))
+		{
+			IPAERR("List is empty\n");
+		}
+		else
+		{
+			list_for_each_entry(entry, &tbl->head_proc_ctx_entry_list, link) {
+				ofst_words = (entry->offset_entry->offset +
+					ipa3_ctx->hdr_proc_ctx_tbl[hpc_tbl].start_offset)
+					>> 5;
+				IPA_DUMP_DBG_FILE(seq, "id:%u hdr_proc_type:%s proc_ctx[32B]:%u",
+					entry->id,
+					ipa3_hdr_proc_type_name[entry->type],
+					ofst_words);
+				if (entry->type >= IPA_HDR_PROC_IPSEC_ENCAP &&
+					entry->type <= IPA_HDR_PROC_IPSEC_DECAP_NXT_RND) {
+					IPA_DUMP_DBG_FILE(seq, "\naction:%u\n"
+						"sa_idx:%u\n"
+						"flt_tbl_id:%u\n"
+						"input_ip_version:%u\n"
+						"output_ip_version:%u\n"
+						"retain_l2_header:%u\n",
+						entry->ipsec_params.action,
+						entry->ipsec_params.sa_idx,
+						entry->ipsec_params.flt_tbl_id,
+						entry->ipsec_params.pre_params.encap.input_ip_version,
+						entry->ipsec_params.pre_params.encap.output_ip_version,
+						entry->ipsec_params.pre_params.encap.retain_l2_header);
+				} else if (entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX ||
+					entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX_DST) {
+					IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
+						"output_ethhdr_negative_offset:%u\n"
+						"output_dscp_pcp_update:%u\n",
+						entry->generic_params.input_ethhdr_negative_offset,
+						entry->generic_params.output_ethhdr_negative_offset,
+						entry->generic_params.output_dscp_pcp_update);
+				} else if (entry->type ==  IPA_HDR_PROC_WWAN_TO_ETHII_EX) {
+					IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
+						"output_ethhdr_negative_offset:%u\n"
+						"output_dscp_pcp_update:%u\n"
+						"input_ethhdr_valid:%u\n",
+						entry->generic_params_v2.input_ethhdr_negative_offset,
+						entry->generic_params_v2.output_ethhdr_negative_offset,
+						entry->generic_params_v2.output_dscp_pcp_update,
+						entry->generic_params_v2.input_ethhdr_valid);
+				} else if (entry->type ==  IPA_HDR_PROC_MARK_DSCP) {
+					IPA_DUMP_DBG_FILE(seq, "input_valid:%u\n"
+					"input_dscp_val:%u\n",
+					entry->pdn_dscp_params.valid,
+					entry->pdn_dscp_params.dscp_val);
 				}
-				else
-				{
-					IPA_DUMP_DBG_FILE(seq, "hdr[words]:%u\n",
-						entry->hdr->offset_entry->offset >> 2);
+				if (entry->is_cookie_valid)
+					IPA_DUMP_DBG_FILE(seq, "sw_prod_cookie_valid:1\n"
+					"sw_cookie_low:0x%x\n"
+					"sw_cookie_high:0x%x\n"
+					"dscp:%u\n"
+					"dscp_valid:%u\n",
+					entry->cookie_params.sw_cookie_low,
+					entry->cookie_params.sw_cookie_high,
+					entry->cookie_params.dscp,
+					entry->cookie_params.dscp_valid);
+				if (entry->hdr) {
+					if (entry->hdr->is_hdr_proc_ctx) {
+						IPA_DUMP_DBG_FILE(seq, "hdr_phys_base:0x%pa\n",
+							&entry->hdr->phys_base);
+					}
+					else
+					{
+						IPA_DUMP_DBG_FILE(seq, "hdr[words]:%u\n",
+							entry->hdr->offset_entry->offset >> 2);
+					}
 				}
 			}
 		}
@@ -1752,10 +1772,10 @@ static int ipa3_read_flt(struct seq_file *seq, void *v)
 {
 	int i;
 	int j;
-	struct ipa3_flt_tbl *tbl;
-	struct ipa3_flt_entry *entry;
+	struct ipa3_flt_tbl *tbl = NULL;
+	struct ipa3_flt_entry *entry = NULL;
 	enum ipa_ip_type ip = (enum ipa_ip_type)seq->private;
-	struct ipa3_rt_tbl *rt_tbl;
+	struct ipa3_rt_tbl *rt_tbl = NULL;
 	u32 rt_tbl_idx;
 	u32 bitmap;
 	bool eq;
@@ -1777,89 +1797,96 @@ static int ipa3_read_flt(struct seq_file *seq, void *v)
 		if (!ipa_is_ep_support_flt(j))
 			continue;
 		tbl = &ipa3_ctx->flt_tbl[j][ip];
-		i = 0;
-		list_for_each_entry(entry, &tbl->head_flt_rule_list, link) {
-			if (entry->cookie != IPA_FLT_COOKIE)
-				continue;
-			if (entry->rule.eq_attrib_type) {
-				rt_tbl_idx = entry->rule.rt_tbl_idx;
-				bitmap = entry->rule.eq_attrib.rule_eq_bitmap;
-				eq = true;
-			} else {
-				rt_tbl = ipa3_id_find(entry->rule.rt_tbl_hdl);
-				if (rt_tbl == NULL ||
-					rt_tbl->cookie != IPA_RT_TBL_COOKIE)
-					rt_tbl_idx =  ~0;
-				else
-					rt_tbl_idx = rt_tbl->idx;
-				bitmap = entry->rule.attrib.attrib_mask;
-				eq = false;
-			}
-			IPA_DUMP_DBG_FILE(seq, "ep_idx:%d rule_idx:%d act:%d rt_tbl_idx:%d \n"
-				"attrib_mask:%08x retain_hdr:%d eq:%d \n"
-				"hashable:%u rule_id:%u max_prio:%u prio:%u \n",
-				j, i, entry->rule.action, rt_tbl_idx,
-				bitmap, entry->rule.retain_hdr, eq,
-				entry->rule.hashable, entry->rule_id,
-				entry->rule.max_prio, entry->prio);
-
-			if (entry->rule.hashable)
-				IPA_DUMP_DBG_FILE(seq, "hash in_sys_preffer:%d, force: %d \n"
-					"enable_stats:%u counter_id:%u\n",
-					tbl->in_sys[IPA_RULE_HASHABLE],
-					tbl->force_sys[IPA_RULE_HASHABLE],
-					entry->rule.enable_stats,
-					entry->cnt_idx);
-			else
-				IPA_DUMP_DBG_FILE(seq, "non-hash in_sys_preffer:%d, force: %d \n"
-					"enable_stats:%u counter_id:%u\n",
-					tbl->in_sys[IPA_RULE_NON_HASHABLE],
-					tbl->force_sys[IPA_RULE_NON_HASHABLE],
-					entry->rule.enable_stats,
-					entry->cnt_idx);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_0)
-				IPA_DUMP_DBG_FILE(seq, "pdn index %d, set metadata %d \n",
-					entry->rule.pdn_idx,
-					entry->rule.set_metadata);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
-				IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod %u \n",
-					entry->rule.close_aggr_irq_mod);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
-				IPA_DUMP_DBG_FILE(seq, "ttl_update %u \n", entry->rule.ttl_update);
-				IPA_DUMP_DBG_FILE(seq, "qos_class %u \n", entry->rule.qos_class);
-			}
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
-				IPA_DUMP_DBG_FILE(seq, "esp_after_udp %u \n", entry->rule.esp_after_udp);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0)
-				IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
-
-			if (eq) {
-				/*
-				 * For eq rules the bitmap printed above is
-				 * rule_eq_bitmap, not attrib_mask, and the
-				 * v7.0+ C_TAG_EQ (VLAN) match is carried in
-				 * rule.attrib - not in eq_attrib. Print it so
-				 * the VLAN match is not invisible here. Must
-				 * come before ipa3_attrib_dump_eq(), which
-				 * emits the trailing per-rule separator.
-				 */
-				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
-					(entry->rule.attrib.attrib_mask &
-						IPA_FLT_VLAN_ID))
-					IPA_DUMP_DBG_FILE(seq,
-						"(C_TAG_EQ: vlan_id:%u attrib_mask:0x%08x) \n",
-						entry->rule.attrib.vlan_id,
-						entry->rule.attrib.attrib_mask);
-				res = ipa3_attrib_dump_eq(
-						&entry->rule.eq_attrib, seq);
-				if (res) {
-					IPAERR_RL("failed read attrib eq\n");
-					goto bail;
+		if(list_empty(&tbl->head_flt_rule_list))
+		{
+			IPAERR("List is empty\n");
+		}
+		else
+		{
+			i = 0;
+			list_for_each_entry(entry, &tbl->head_flt_rule_list, link) {
+				if (entry->cookie != IPA_FLT_COOKIE)
+					continue;
+				if (entry->rule.eq_attrib_type) {
+					rt_tbl_idx = entry->rule.rt_tbl_idx;
+					bitmap = entry->rule.eq_attrib.rule_eq_bitmap;
+					eq = true;
+				} else {
+					rt_tbl = ipa3_id_find(entry->rule.rt_tbl_hdl);
+					if (rt_tbl == NULL ||
+						rt_tbl->cookie != IPA_RT_TBL_COOKIE)
+						rt_tbl_idx =  ~0;
+					else
+						rt_tbl_idx = rt_tbl->idx;
+					bitmap = entry->rule.attrib.attrib_mask;
+					eq = false;
 				}
-			} else
-				ipa3_attrib_dump(
-					&entry->rule.attrib, ip, seq);
-			i++;
+				IPA_DUMP_DBG_FILE(seq, "ep_idx:%d rule_idx:%d act:%d rt_tbl_idx:%d \n"
+					"attrib_mask:%08x retain_hdr:%d eq:%d \n"
+					"hashable:%u rule_id:%u max_prio:%u prio:%u \n",
+					j, i, entry->rule.action, rt_tbl_idx,
+					bitmap, entry->rule.retain_hdr, eq,
+					entry->rule.hashable, entry->rule_id,
+					entry->rule.max_prio, entry->prio);
+
+				if (entry->rule.hashable)
+					IPA_DUMP_DBG_FILE(seq, "hash in_sys_preffer:%d, force: %d \n"
+						"enable_stats:%u counter_id:%u\n",
+						tbl->in_sys[IPA_RULE_HASHABLE],
+						tbl->force_sys[IPA_RULE_HASHABLE],
+						entry->rule.enable_stats,
+						entry->cnt_idx);
+				else
+					IPA_DUMP_DBG_FILE(seq, "non-hash in_sys_preffer:%d, force: %d \n"
+						"enable_stats:%u counter_id:%u\n",
+						tbl->in_sys[IPA_RULE_NON_HASHABLE],
+						tbl->force_sys[IPA_RULE_NON_HASHABLE],
+						entry->rule.enable_stats,
+						entry->cnt_idx);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_0)
+					IPA_DUMP_DBG_FILE(seq, "pdn index %d, set metadata %d \n",
+						entry->rule.pdn_idx,
+						entry->rule.set_metadata);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
+					IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod %u \n",
+						entry->rule.close_aggr_irq_mod);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
+					IPA_DUMP_DBG_FILE(seq, "ttl_update %u \n", entry->rule.ttl_update);
+					IPA_DUMP_DBG_FILE(seq, "qos_class %u \n", entry->rule.qos_class);
+				}
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
+					IPA_DUMP_DBG_FILE(seq, "esp_after_udp %u \n", entry->rule.esp_after_udp);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0)
+					IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
+
+				if (eq) {
+					/*
+					* For eq rules the bitmap printed above is
+					* rule_eq_bitmap, not attrib_mask, and the
+					* v7.0+ C_TAG_EQ (VLAN) match is carried in
+					* rule.attrib - not in eq_attrib. Print it so
+					* the VLAN match is not invisible here. Must
+					* come before ipa3_attrib_dump_eq(), which
+					* emits the trailing per-rule separator.
+					*/
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+						(entry->rule.attrib.attrib_mask &
+							IPA_FLT_VLAN_ID))
+						IPA_DUMP_DBG_FILE(seq,
+							"(C_TAG_EQ: vlan_id:%u attrib_mask:0x%08x) \n",
+							entry->rule.attrib.vlan_id,
+							entry->rule.attrib.attrib_mask);
+					res = ipa3_attrib_dump_eq(
+							&entry->rule.eq_attrib, seq);
+					if (res) {
+						IPAERR_RL("failed read attrib eq\n");
+						goto bail;
+					}
+				} else
+					ipa3_attrib_dump(
+						&entry->rule.attrib, ip, seq);
+				i++;
+			}
 		}
 	}
 bail:
