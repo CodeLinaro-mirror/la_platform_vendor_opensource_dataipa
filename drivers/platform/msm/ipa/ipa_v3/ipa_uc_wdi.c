@@ -2664,7 +2664,7 @@ int ipa_disable_wdi_pipe(u32 clnt_hdl)
 
 	if (ep->uc_offload_state != (IPA_WDI_CONNECTED | IPA_WDI_ENABLED)) {
 		IPAERR("WDI channel bad state %d\n", ep->uc_offload_state);
-		return -EFAULT;
+		return 0;
 	}
 	IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
 
@@ -3003,7 +3003,7 @@ int ipa_suspend_wdi_pipe(u32 clnt_hdl)
 	if (ep->uc_offload_state != (IPA_WDI_CONNECTED | IPA_WDI_ENABLED |
 				IPA_WDI_RESUMED)) {
 		IPAERR("WDI channel bad state %d\n", ep->uc_offload_state);
-		return -EFAULT;
+		return 0;
 	}
 
 	suspend.params.ipa_pipe_number = clnt_hdl;
