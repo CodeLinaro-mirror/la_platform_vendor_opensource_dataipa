@@ -1997,7 +1997,7 @@ void ipa3_save_flt_snapshot(enum ipa_ip_type ip)
 				continue;
 			}
 
-			new_flt_rules = kcalloc(num_rules, sizeof(struct ipa3_flt_entry), GFP_KERNEL);
+			new_flt_rules = kvzalloc(num_rules * sizeof(struct ipa3_flt_entry), GFP_KERNEL);
 			if (!new_flt_rules) {
 				IPADBG("Failed to alloc rules for flt ep %d ip %d snapshot, keeping stale capture\n",
 					i, ip);
@@ -2005,7 +2005,7 @@ void ipa3_save_flt_snapshot(enum ipa_ip_type ip)
 			}
 
 			if (data->rules)
-				kfree(data->rules);
+				kvfree(data->rules);
 
 			data->rules = new_flt_rules;
 			data->count = 0;

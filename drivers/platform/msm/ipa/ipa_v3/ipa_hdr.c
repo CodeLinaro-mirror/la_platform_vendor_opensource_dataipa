@@ -1600,7 +1600,7 @@ void ipa3_save_hdr_snapshot(void)
 			continue;
 		}
 
-		new_hdr_entry = kcalloc(num_hdrs, sizeof(struct ipa3_hdr_entry), GFP_KERNEL);
+		new_hdr_entry = kvzalloc(num_hdrs * sizeof(struct ipa3_hdr_entry), GFP_KERNEL);
 		if (!new_hdr_entry) {
 			IPADBG("Failed to alloc entries for hdr tbl %d snapshot, keeping stale capture\n",
 				hdr_tbl);
@@ -1608,7 +1608,7 @@ void ipa3_save_hdr_snapshot(void)
 		}
 
 		if(data->entries)
-			kfree(data->entries);
+			kvfree(data->entries);
 
 		data->entries = new_hdr_entry;
 		data->count = 0;
@@ -1673,7 +1673,7 @@ void ipa3_save_proc_ctx_hdr_snapshot(void)
 			continue;
 		}
 
-		new_proc_ctx_hdr_entry = kcalloc(num_proc_ctx_hdrs, sizeof(struct ipa3_hdr_proc_ctx_entry), GFP_KERNEL);
+		new_proc_ctx_hdr_entry = kvzalloc(num_proc_ctx_hdrs * sizeof(struct ipa3_hdr_proc_ctx_entry), GFP_KERNEL);
 		if (!new_proc_ctx_hdr_entry) {
 			IPADBG("Failed to alloc entries for proc ctx hdr tbl %d snapshot, keeping stale capture\n",
 				hpc_tbl);
@@ -1681,7 +1681,7 @@ void ipa3_save_proc_ctx_hdr_snapshot(void)
 		}
 
 		if(data->entries)
-			kfree(data->entries);
+			kvfree(data->entries);
 
 		data->entries = new_proc_ctx_hdr_entry;
 		data->count = 0;
