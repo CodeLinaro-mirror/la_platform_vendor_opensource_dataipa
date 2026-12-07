@@ -944,7 +944,7 @@ static int ipa3_read_hdr(struct seq_file *seq, void *v)
 {
 	int nbytes = 0;
 	int i = 0;
-	struct ipa3_hdr_entry *entry;
+	struct ipa3_hdr_entry *entry = NULL;
 	enum hdr_tbl_storage hdr_tbl;
 	struct ipa_hdr_offset_entry *offset_entry;
 	unsigned int offset_count;
@@ -1314,9 +1314,9 @@ static int ipa3_open_dbg(struct inode *inode, struct file *file)
 static int ipa3_read_rt(struct seq_file *seq, void *v)
 {
 	int i = 0;
-	struct ipa3_rt_tbl *tbl;
-	struct ipa3_rt_entry *entry;
-	struct ipa3_rt_tbl_set *set;
+	struct ipa3_rt_tbl *tbl = NULL;
+	struct ipa3_rt_entry *entry = NULL;
+	struct ipa3_rt_tbl_set *set = NULL;
 	enum ipa_ip_type ip = (enum ipa_ip_type)seq->private;
 	u32 ofst;
 	u32 ofst_words;
@@ -1335,87 +1335,100 @@ static int ipa3_read_rt(struct seq_file *seq, void *v)
 		IPA_DUMP_DBG_FILE_PUTS(seq, "Non-Hashable table resides on local memory\n");
 	else
 		IPA_DUMP_DBG_FILE_PUTS(seq, "Non-Hashable table resides on system (ddr) memory\n");
+	if(list_empty(&set->head_rt_tbl_list))
+	{
+		IPAERR("Rt table list is empty\n");
+	}
+	else
+	{
+		list_for_each_entry(tbl, &set->head_rt_tbl_list, link) {
+			i = 0;
+			if(list_empty(&tbl->head_rt_rule_list))
+			{
+				IPAERR("Rt rule list is empty\n");
+			}
+			else
+			{
+				list_for_each_entry(entry, &tbl->head_rt_rule_list, link) {
+					IPA_DUMP_DBG_FILE(seq, "tbl_idx:%d tbl_name:%s tbl_ref:%u \n",
+						entry->tbl->idx, entry->tbl->name,
+						entry->tbl->ref_cnt);
+					if (entry->proc_ctx &&
+						(!ipa3_check_idr_if_freed(entry->proc_ctx))) {
+						ofst = entry->proc_ctx->offset_entry->offset;
+						is_lcl = entry->proc_ctx->is_lcl;
+						ofst_words = is_lcl ?
+							(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_LCL].start_offset) >> 5 :
+							(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_SYS].start_offset) >> 5;
+						IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n"
+							"proc_ctx[32B]:%u attrib_mask:%08x \n",
+							i, entry->rule.dst,
+							(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
+							ipa_get_ep_mapping(entry->rule.dst),
+							is_lcl,
+							ofst_words,
+							entry->rule.attrib.attrib_mask);
+						if (entry->proc_ctx->type == IPA_HDR_PROC_MARK_DSCP)
+							IPA_DUMP_DBG_FILE(seq,
+								"dscp_mark:{valid:%u val:%u} (egress rewrite) ",
+								entry->proc_ctx->pdn_dscp_params.valid,
+								entry->proc_ctx->pdn_dscp_params.dscp_val);
+					} else {
+						if (entry->hdr && !entry->hdr->is_hdr_proc_ctx)
+						{
+							ofst = entry->hdr->offset_entry->offset;
+						}
+						else
+						{
+							ofst = 0;
+						}
+						IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n",
+							i, entry->rule.dst,
+							(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
+							ipa_get_ep_mapping(entry->rule.dst),
+							!(entry->hdr && entry->hdr->is_lcl));
+						if(entry->hdr && entry->hdr->is_hdr_proc_ctx)
+							IPA_DUMP_DBG_FILE(seq, "phys_base=0x%pa attrib_mask:%08x hdr_in_ext %u \n",
+							&entry->hdr->phys_base,
+							entry->rule.attrib.attrib_mask,
+							(entry->hdr->is_hdr_proc_ctx));
 
-	list_for_each_entry(tbl, &set->head_rt_tbl_list, link) {
-		i = 0;
-		list_for_each_entry(entry, &tbl->head_rt_rule_list, link) {
-			IPA_DUMP_DBG_FILE(seq, "tbl_idx:%d tbl_name:%s tbl_ref:%u \n",
-				entry->tbl->idx, entry->tbl->name,
-				entry->tbl->ref_cnt);
-			if (entry->proc_ctx &&
-				(!ipa3_check_idr_if_freed(entry->proc_ctx))) {
-				ofst = entry->proc_ctx->offset_entry->offset;
-				is_lcl = entry->proc_ctx->is_lcl;
-				ofst_words = is_lcl ?
-					(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_LCL].start_offset) >> 5 :
-					(ofst + ipa3_ctx->hdr_proc_ctx_tbl[HPC_TBL_SYS].start_offset) >> 5;
-				IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n"
-					"proc_ctx[32B]:%u attrib_mask:%08x \n",
-					i, entry->rule.dst,
-					(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
-					ipa_get_ep_mapping(entry->rule.dst),
-					is_lcl,
-					ofst_words,
-					entry->rule.attrib.attrib_mask);
-				if (entry->proc_ctx->type == IPA_HDR_PROC_MARK_DSCP)
-					IPA_DUMP_DBG_FILE(seq,
-						"dscp_mark:{valid:%u val:%u} (egress rewrite) ",
-						entry->proc_ctx->pdn_dscp_params.valid,
-						entry->proc_ctx->pdn_dscp_params.dscp_val);
-			} else {
-				if (entry->hdr && !entry->hdr->is_hdr_proc_ctx)
-				{
-					ofst = entry->hdr->offset_entry->offset;
+						else
+
+						IPA_DUMP_DBG_FILE(seq, "hdr_ofst[words]:%u attrib_mask:%08x hdr_in_ext %u \n",
+							ofst >> 2,
+							entry->rule.attrib.attrib_mask,
+							(entry->hdr && entry->hdr->in_apps_headers_ext));
+					}
+					IPA_DUMP_DBG_FILE(seq, "rule_id:%u max_prio:%u prio:%u cat:%u sub_cat:%u \n"
+						"enable_stats:%u counter_id:%u \n"
+						"hashable:%u retain_hdr:%u \n",
+						entry->rule_id, entry->rule.max_prio, entry->prio,
+						entry->cat, entry->sub_cat,
+						entry->rule.enable_stats,
+						entry->cnt_idx,
+						entry->rule.hashable,
+						entry->rule.retain_hdr);
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
+						IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod: %u \n",
+							entry->rule.close_aggr_irq_mod);
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
+						IPA_DUMP_DBG_FILE(seq, "ttl_update: %u \n", entry->rule.ttl_update);
+						IPA_DUMP_DBG_FILE(seq, "qos_class: %u \n", entry->rule.qos_class);
+						IPA_DUMP_DBG_FILE(seq, "skip_ingress: %u \n", entry->rule.skip_ingress);
+					}
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
+						IPA_DUMP_DBG_FILE(seq, "esp_after_udp: %u \n", entry->rule.esp_after_udp);
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+						IPA_DUMP_DBG_FILE(seq, "hpc_fetch_len: %u \n", entry->rule.hpc_fetch_len);
+						IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
+					}
+
+					IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
+					ipa3_attrib_dump(&entry->rule.attrib, ip, seq);
+					i++;
 				}
-				else
-				{
-					ofst = 0;
-				}
-				IPA_DUMP_DBG_FILE(seq, "rule_idx:%d dst:%d ep:%d S:%u \n",
-					i, entry->rule.dst,
-					(entry->rule.dst == IPA_CLIENT_MAX) ? 0xFF :
-					ipa_get_ep_mapping(entry->rule.dst),
-					!(entry->hdr && entry->hdr->is_lcl));
-				if(entry->hdr && entry->hdr->is_hdr_proc_ctx)
-					IPA_DUMP_DBG_FILE(seq, "phys_base=0x%pa attrib_mask:%08x hdr_in_ext %u \n",
-					&entry->hdr->phys_base,
-					entry->rule.attrib.attrib_mask,
-					(entry->hdr->is_hdr_proc_ctx));
-
-				else
-
-				IPA_DUMP_DBG_FILE(seq, "hdr_ofst[words]:%u attrib_mask:%08x hdr_in_ext %u \n",
-					ofst >> 2,
-					entry->rule.attrib.attrib_mask,
-					(entry->hdr && entry->hdr->in_apps_headers_ext));
 			}
-			IPA_DUMP_DBG_FILE(seq, "rule_id:%u max_prio:%u prio:%u cat:%u sub_cat:%u \n"
-				"enable_stats:%u counter_id:%u \n"
-				"hashable:%u retain_hdr:%u \n",
-				entry->rule_id, entry->rule.max_prio, entry->prio,
-				entry->cat, entry->sub_cat,
-				entry->rule.enable_stats,
-				entry->cnt_idx,
-				entry->rule.hashable,
-				entry->rule.retain_hdr);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
-				IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod: %u \n",
-					entry->rule.close_aggr_irq_mod);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
-				IPA_DUMP_DBG_FILE(seq, "ttl_update: %u \n", entry->rule.ttl_update);
-				IPA_DUMP_DBG_FILE(seq, "qos_class: %u \n", entry->rule.qos_class);
-				IPA_DUMP_DBG_FILE(seq, "skip_ingress: %u \n", entry->rule.skip_ingress);
-			}
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
-				IPA_DUMP_DBG_FILE(seq, "esp_after_udp: %u \n", entry->rule.esp_after_udp);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
-				IPA_DUMP_DBG_FILE(seq, "hpc_fetch_len: %u \n", entry->rule.hpc_fetch_len);
-				IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
-			}
-
-			IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
-			ipa3_attrib_dump(&entry->rule.attrib, ip, seq);
-			i++;
 		}
 	}
 	IPA_DUMP_DBG_FILE_PUTS(seq, "==== Routing Tables End ====\n");
@@ -1591,8 +1604,8 @@ static int ipa3_rt_hw_open(struct inode *inode, struct file *file)
  */
 static int ipa3_read_proc_ctx(struct seq_file *seq, void *v)
 {
-	struct ipa3_hdr_proc_ctx_tbl *tbl;
-	struct ipa3_hdr_proc_ctx_entry *entry;
+	struct ipa3_hdr_proc_ctx_tbl *tbl = NULL;
+	struct ipa3_hdr_proc_ctx_entry *entry = NULL;
 	u32 ofst_words;
 	enum hpc_tbl_storage hpc_tbl;
 	int res = 0;
@@ -1606,70 +1619,77 @@ static int ipa3_read_proc_ctx(struct seq_file *seq, void *v)
 		else
 			IPA_DUMP_DBG_FILE_PUTS(seq, "Table resides on system(ddr) memory\n");
 
-		list_for_each_entry(entry, &tbl->head_proc_ctx_entry_list, link) {
-			ofst_words = (entry->offset_entry->offset +
-				ipa3_ctx->hdr_proc_ctx_tbl[hpc_tbl].start_offset)
-				>> 5;
-			IPA_DUMP_DBG_FILE(seq, "id:%u hdr_proc_type:%s proc_ctx[32B]:%u",
-				entry->id,
-				ipa3_hdr_proc_type_name[entry->type],
-				ofst_words);
-			if (entry->type >= IPA_HDR_PROC_IPSEC_ENCAP &&
-				entry->type <= IPA_HDR_PROC_IPSEC_DECAP_NXT_RND) {
-				IPA_DUMP_DBG_FILE(seq, "\naction:%u\n"
-					"sa_idx:%u\n"
-					"flt_tbl_id:%u\n"
-					"input_ip_version:%u\n"
-					"output_ip_version:%u\n"
-					"retain_l2_header:%u\n",
-					entry->ipsec_params.action,
-					entry->ipsec_params.sa_idx,
-					entry->ipsec_params.flt_tbl_id,
-					entry->ipsec_params.pre_params.encap.input_ip_version,
-					entry->ipsec_params.pre_params.encap.output_ip_version,
-					entry->ipsec_params.pre_params.encap.retain_l2_header);
-			} else if (entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX ||
-				entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX_DST) {
-				IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
-					"output_ethhdr_negative_offset:%u\n"
-					"output_dscp_pcp_update:%u\n",
-					entry->generic_params.input_ethhdr_negative_offset,
-					entry->generic_params.output_ethhdr_negative_offset,
-					entry->generic_params.output_dscp_pcp_update);
-			} else if (entry->type ==  IPA_HDR_PROC_WWAN_TO_ETHII_EX) {
-				IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
-					"output_ethhdr_negative_offset:%u\n"
-					"output_dscp_pcp_update:%u\n"
-					"input_ethhdr_valid:%u\n",
-					entry->generic_params_v2.input_ethhdr_negative_offset,
-					entry->generic_params_v2.output_ethhdr_negative_offset,
-					entry->generic_params_v2.output_dscp_pcp_update,
-					entry->generic_params_v2.input_ethhdr_valid);
-			} else if (entry->type ==  IPA_HDR_PROC_MARK_DSCP) {
-				IPA_DUMP_DBG_FILE(seq, "input_valid:%u\n"
-				"input_dscp_val:%u\n",
-				entry->pdn_dscp_params.valid,
-				entry->pdn_dscp_params.dscp_val);
-			}
-			if (entry->is_cookie_valid)
-				IPA_DUMP_DBG_FILE(seq, "sw_prod_cookie_valid:1\n"
-				"sw_cookie_low:0x%x\n"
-				"sw_cookie_high:0x%x\n"
-				"dscp:%u\n"
-				"dscp_valid:%u\n",
-				entry->cookie_params.sw_cookie_low,
-				entry->cookie_params.sw_cookie_high,
-				entry->cookie_params.dscp,
-				entry->cookie_params.dscp_valid);
-			if (entry->hdr) {
-				if (entry->hdr->is_hdr_proc_ctx) {
-					IPA_DUMP_DBG_FILE(seq, "hdr_phys_base:0x%pa\n",
-						&entry->hdr->phys_base);
+		if(list_empty(&tbl->head_proc_ctx_entry_list))
+		{
+			IPAERR("List is empty\n");
+		}
+		else
+		{
+			list_for_each_entry(entry, &tbl->head_proc_ctx_entry_list, link) {
+				ofst_words = (entry->offset_entry->offset +
+					ipa3_ctx->hdr_proc_ctx_tbl[hpc_tbl].start_offset)
+					>> 5;
+				IPA_DUMP_DBG_FILE(seq, "id:%u hdr_proc_type:%s proc_ctx[32B]:%u",
+					entry->id,
+					ipa3_hdr_proc_type_name[entry->type],
+					ofst_words);
+				if (entry->type >= IPA_HDR_PROC_IPSEC_ENCAP &&
+					entry->type <= IPA_HDR_PROC_IPSEC_DECAP_NXT_RND) {
+					IPA_DUMP_DBG_FILE(seq, "\naction:%u\n"
+						"sa_idx:%u\n"
+						"flt_tbl_id:%u\n"
+						"input_ip_version:%u\n"
+						"output_ip_version:%u\n"
+						"retain_l2_header:%u\n",
+						entry->ipsec_params.action,
+						entry->ipsec_params.sa_idx,
+						entry->ipsec_params.flt_tbl_id,
+						entry->ipsec_params.pre_params.encap.input_ip_version,
+						entry->ipsec_params.pre_params.encap.output_ip_version,
+						entry->ipsec_params.pre_params.encap.retain_l2_header);
+				} else if (entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX ||
+					entry->type == IPA_HDR_PROC_ETHII_TO_ETHII_EX_DST) {
+					IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
+						"output_ethhdr_negative_offset:%u\n"
+						"output_dscp_pcp_update:%u\n",
+						entry->generic_params.input_ethhdr_negative_offset,
+						entry->generic_params.output_ethhdr_negative_offset,
+						entry->generic_params.output_dscp_pcp_update);
+				} else if (entry->type ==  IPA_HDR_PROC_WWAN_TO_ETHII_EX) {
+					IPA_DUMP_DBG_FILE(seq, "input_ethhdr_negative_offset:%u\n"
+						"output_ethhdr_negative_offset:%u\n"
+						"output_dscp_pcp_update:%u\n"
+						"input_ethhdr_valid:%u\n",
+						entry->generic_params_v2.input_ethhdr_negative_offset,
+						entry->generic_params_v2.output_ethhdr_negative_offset,
+						entry->generic_params_v2.output_dscp_pcp_update,
+						entry->generic_params_v2.input_ethhdr_valid);
+				} else if (entry->type ==  IPA_HDR_PROC_MARK_DSCP) {
+					IPA_DUMP_DBG_FILE(seq, "input_valid:%u\n"
+					"input_dscp_val:%u\n",
+					entry->pdn_dscp_params.valid,
+					entry->pdn_dscp_params.dscp_val);
 				}
-				else
-				{
-					IPA_DUMP_DBG_FILE(seq, "hdr[words]:%u\n",
-						entry->hdr->offset_entry->offset >> 2);
+				if (entry->is_cookie_valid)
+					IPA_DUMP_DBG_FILE(seq, "sw_prod_cookie_valid:1\n"
+					"sw_cookie_low:0x%x\n"
+					"sw_cookie_high:0x%x\n"
+					"dscp:%u\n"
+					"dscp_valid:%u\n",
+					entry->cookie_params.sw_cookie_low,
+					entry->cookie_params.sw_cookie_high,
+					entry->cookie_params.dscp,
+					entry->cookie_params.dscp_valid);
+				if (entry->hdr) {
+					if (entry->hdr->is_hdr_proc_ctx) {
+						IPA_DUMP_DBG_FILE(seq, "hdr_phys_base:0x%pa\n",
+							&entry->hdr->phys_base);
+					}
+					else
+					{
+						IPA_DUMP_DBG_FILE(seq, "hdr[words]:%u\n",
+							entry->hdr->offset_entry->offset >> 2);
+					}
 				}
 			}
 		}
@@ -1684,6 +1704,65 @@ static int ipa3_proc_ctx_open(struct inode *inode, struct file *file)
 	return single_open(file, ipa3_read_proc_ctx, inode->i_private);
 }
 
+static void ipa3_qos_rules_print_addr(struct seq_file *seq, uint8_t ip_type,
+				      const uint32_t *addr)
+{
+	/* client_addr is copied from ClientDB, already in network byte order */
+	if (ip_type == IPA_IP_v6)
+		seq_printf(seq, "%pI6c", addr);
+	else
+		seq_printf(seq, "%pI4", addr);
+}
+
+/*
+ * seq: seq_file descriptor
+ * v: Unused parameter, required by the seq_file show/read signature.
+ */
+static int ipa3_read_qos_rules(struct seq_file *seq, void *v)
+{
+	struct ipa3_qos_config_node *node;
+	int nodes = 0;
+	uint16_t i;
+
+	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
+	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
+		seq_printf(seq,
+			   "qos_id:%u ip:%s tc:%u proto:%u dscp_mark:%u refcount:%u primary_rt_hdl:%u rules:%u\n",
+			   node->qos_id,
+			   node->config.ip_type == IPA_IP_v6 ? "v6" : "v4",
+			   node->config.traffic_class, node->config.protocol,
+			   node->config.dscp_mark_val, node->refcount,
+			   node->config.qos_rule_hdl, node->num_rules);
+
+		for (i = 0; i < node->num_rules; i++) {
+			seq_printf(seq, "  [%u] client:", i);
+			ipa3_qos_rules_print_addr(seq, node->rules[i].ip_type,
+						  node->rules[i].client_addr);
+			seq_printf(seq, " rt_hdl:%u proc_ctx_hdl:%u\n",
+				   node->rules[i].rule_hdl,
+				   node->rules[i].proc_ctx_hdl);
+		}
+
+		/* Installed but untracked (rules[] alloc failed): only the mirror is known. */
+		if (!node->num_rules && node->config.qos_rule_hdl)
+			seq_printf(seq, "  [-] client:untracked rt_hdl:%u proc_ctx_hdl:%u\n",
+				   node->config.qos_rule_hdl,
+				   node->config.proc_ctx_hdl);
+		nodes++;
+	}
+	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
+
+	if (!nodes)
+		seq_puts(seq, "No QoS filters configured\n");
+
+	return 0;
+}
+
+static int ipa3_qos_rules_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ipa3_read_qos_rules, inode->i_private);
+}
+
 /*
  * seq: seq_file descriptor
  * v: Unused parameter, required by the seq_file show/read signature.
@@ -1693,10 +1772,10 @@ static int ipa3_read_flt(struct seq_file *seq, void *v)
 {
 	int i;
 	int j;
-	struct ipa3_flt_tbl *tbl;
-	struct ipa3_flt_entry *entry;
+	struct ipa3_flt_tbl *tbl = NULL;
+	struct ipa3_flt_entry *entry = NULL;
 	enum ipa_ip_type ip = (enum ipa_ip_type)seq->private;
-	struct ipa3_rt_tbl *rt_tbl;
+	struct ipa3_rt_tbl *rt_tbl = NULL;
 	u32 rt_tbl_idx;
 	u32 bitmap;
 	bool eq;
@@ -1718,73 +1797,96 @@ static int ipa3_read_flt(struct seq_file *seq, void *v)
 		if (!ipa_is_ep_support_flt(j))
 			continue;
 		tbl = &ipa3_ctx->flt_tbl[j][ip];
-		i = 0;
-		list_for_each_entry(entry, &tbl->head_flt_rule_list, link) {
-			if (entry->cookie != IPA_FLT_COOKIE)
-				continue;
-			if (entry->rule.eq_attrib_type) {
-				rt_tbl_idx = entry->rule.rt_tbl_idx;
-				bitmap = entry->rule.eq_attrib.rule_eq_bitmap;
-				eq = true;
-			} else {
-				rt_tbl = ipa3_id_find(entry->rule.rt_tbl_hdl);
-				if (rt_tbl == NULL ||
-					rt_tbl->cookie != IPA_RT_TBL_COOKIE)
-					rt_tbl_idx =  ~0;
-				else
-					rt_tbl_idx = rt_tbl->idx;
-				bitmap = entry->rule.attrib.attrib_mask;
-				eq = false;
-			}
-			IPA_DUMP_DBG_FILE(seq, "ep_idx:%d rule_idx:%d act:%d rt_tbl_idx:%d \n"
-				"attrib_mask:%08x retain_hdr:%d eq:%d \n"
-				"hashable:%u rule_id:%u max_prio:%u prio:%u \n",
-				j, i, entry->rule.action, rt_tbl_idx,
-				bitmap, entry->rule.retain_hdr, eq,
-				entry->rule.hashable, entry->rule_id,
-				entry->rule.max_prio, entry->prio);
-
-			if (entry->rule.hashable)
-				IPA_DUMP_DBG_FILE(seq, "hash in_sys_preffer:%d, force: %d \n"
-					"enable_stats:%u counter_id:%u\n",
-					tbl->in_sys[IPA_RULE_HASHABLE],
-					tbl->force_sys[IPA_RULE_HASHABLE],
-					entry->rule.enable_stats,
-					entry->cnt_idx);
-			else
-				IPA_DUMP_DBG_FILE(seq, "non-hash in_sys_preffer:%d, force: %d \n"
-					"enable_stats:%u counter_id:%u\n",
-					tbl->in_sys[IPA_RULE_NON_HASHABLE],
-					tbl->force_sys[IPA_RULE_NON_HASHABLE],
-					entry->rule.enable_stats,
-					entry->cnt_idx);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_0)
-				IPA_DUMP_DBG_FILE(seq, "pdn index %d, set metadata %d \n",
-					entry->rule.pdn_idx,
-					entry->rule.set_metadata);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
-				IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod %u \n",
-					entry->rule.close_aggr_irq_mod);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
-				IPA_DUMP_DBG_FILE(seq, "ttl_update %u \n", entry->rule.ttl_update);
-				IPA_DUMP_DBG_FILE(seq, "qos_class %u \n", entry->rule.qos_class);
-			}
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
-				IPA_DUMP_DBG_FILE(seq, "esp_after_udp %u \n", entry->rule.esp_after_udp);
-			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0)
-				IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
-
-			if (eq) {
-				res = ipa3_attrib_dump_eq(
-						&entry->rule.eq_attrib, seq);
-				if (res) {
-					IPAERR_RL("failed read attrib eq\n");
-					goto bail;
+		if(list_empty(&tbl->head_flt_rule_list))
+		{
+			IPAERR("List is empty\n");
+		}
+		else
+		{
+			i = 0;
+			list_for_each_entry(entry, &tbl->head_flt_rule_list, link) {
+				if (entry->cookie != IPA_FLT_COOKIE)
+					continue;
+				if (entry->rule.eq_attrib_type) {
+					rt_tbl_idx = entry->rule.rt_tbl_idx;
+					bitmap = entry->rule.eq_attrib.rule_eq_bitmap;
+					eq = true;
+				} else {
+					rt_tbl = ipa3_id_find(entry->rule.rt_tbl_hdl);
+					if (rt_tbl == NULL ||
+						rt_tbl->cookie != IPA_RT_TBL_COOKIE)
+						rt_tbl_idx =  ~0;
+					else
+						rt_tbl_idx = rt_tbl->idx;
+					bitmap = entry->rule.attrib.attrib_mask;
+					eq = false;
 				}
-			} else
-				ipa3_attrib_dump(
-					&entry->rule.attrib, ip, seq);
-			i++;
+				IPA_DUMP_DBG_FILE(seq, "ep_idx:%d rule_idx:%d act:%d rt_tbl_idx:%d \n"
+					"attrib_mask:%08x retain_hdr:%d eq:%d \n"
+					"hashable:%u rule_id:%u max_prio:%u prio:%u \n",
+					j, i, entry->rule.action, rt_tbl_idx,
+					bitmap, entry->rule.retain_hdr, eq,
+					entry->rule.hashable, entry->rule_id,
+					entry->rule.max_prio, entry->prio);
+
+				if (entry->rule.hashable)
+					IPA_DUMP_DBG_FILE(seq, "hash in_sys_preffer:%d, force: %d \n"
+						"enable_stats:%u counter_id:%u\n",
+						tbl->in_sys[IPA_RULE_HASHABLE],
+						tbl->force_sys[IPA_RULE_HASHABLE],
+						entry->rule.enable_stats,
+						entry->cnt_idx);
+				else
+					IPA_DUMP_DBG_FILE(seq, "non-hash in_sys_preffer:%d, force: %d \n"
+						"enable_stats:%u counter_id:%u\n",
+						tbl->in_sys[IPA_RULE_NON_HASHABLE],
+						tbl->force_sys[IPA_RULE_NON_HASHABLE],
+						entry->rule.enable_stats,
+						entry->cnt_idx);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_0)
+					IPA_DUMP_DBG_FILE(seq, "pdn index %d, set metadata %d \n",
+						entry->rule.pdn_idx,
+						entry->rule.set_metadata);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
+					IPA_DUMP_DBG_FILE(seq, "close_aggr_irq_mod %u \n",
+						entry->rule.close_aggr_irq_mod);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_5) {
+					IPA_DUMP_DBG_FILE(seq, "ttl_update %u \n", entry->rule.ttl_update);
+					IPA_DUMP_DBG_FILE(seq, "qos_class %u \n", entry->rule.qos_class);
+				}
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0)
+					IPA_DUMP_DBG_FILE(seq, "esp_after_udp %u \n", entry->rule.esp_after_udp);
+				if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0)
+					IPA_DUMP_DBG_FILE(seq, "rule_type: %u \n", entry->rule.rule_type);
+
+				if (eq) {
+					/*
+					* For eq rules the bitmap printed above is
+					* rule_eq_bitmap, not attrib_mask, and the
+					* v7.0+ C_TAG_EQ (VLAN) match is carried in
+					* rule.attrib - not in eq_attrib. Print it so
+					* the VLAN match is not invisible here. Must
+					* come before ipa3_attrib_dump_eq(), which
+					* emits the trailing per-rule separator.
+					*/
+					if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+						(entry->rule.attrib.attrib_mask &
+							IPA_FLT_VLAN_ID))
+						IPA_DUMP_DBG_FILE(seq,
+							"(C_TAG_EQ: vlan_id:%u attrib_mask:0x%08x) \n",
+							entry->rule.attrib.vlan_id,
+							entry->rule.attrib.attrib_mask);
+					res = ipa3_attrib_dump_eq(
+							&entry->rule.eq_attrib, seq);
+					if (res) {
+						IPAERR_RL("failed read attrib eq\n");
+						goto bail;
+					}
+				} else
+					ipa3_attrib_dump(
+						&entry->rule.attrib, ip, seq);
+				i++;
+			}
 		}
 	}
 bail:
@@ -1797,6 +1899,32 @@ bail:
 static int ipa3_flt_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, ipa3_read_flt, inode->i_private);
+}
+
+/*
+ * Dump the IPA v7.0+ native L2 equations. These have no representation in the
+ * UAPI struct ipa_ipfltri_rule_eq, so ipa3_attrib_dump_eq() cannot show them
+ * and rule_eq_bitmap (printed as "attrib_mask") masks off their en_rule bits.
+ */
+static void ipa3_dump_l2_eq(const struct ipahal_l2_eq_info *l2_eq,
+	struct seq_file *seq)
+{
+	if (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)
+		return;
+
+	IPA_DUMP_DBG_FILE(seq, "en_rule(full):%08x \n", l2_eq->en_rule);
+
+	if (l2_eq->s_tag_present)
+		IPA_DUMP_DBG_FILE(seq,
+			"(S_TAG_EQ: mask:0x%08x val:0x%08x tpid:0x%04x vlan_id:%u) \n",
+			l2_eq->s_tag_mask, l2_eq->s_tag_value,
+			l2_eq->s_tag_value >> 16, l2_eq->s_tag_value & 0xFFF);
+
+	if (l2_eq->c_tag_present)
+		IPA_DUMP_DBG_FILE(seq,
+			"(C_TAG_EQ: mask:0x%08x val:0x%08x tpid:0x%04x vlan_id:%u) \n",
+			l2_eq->c_tag_mask, l2_eq->c_tag_value,
+			l2_eq->c_tag_value >> 16, l2_eq->c_tag_value & 0xFFF);
 }
 
 /*
@@ -1879,6 +2007,7 @@ static int ipa3_read_flt_hw(struct seq_file *seq, void *v)
 			}
 
 			IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
+			ipa3_dump_l2_eq(&rules[rl].l2_eq, seq);
 			res = ipa3_attrib_dump_eq(&rules[rl].rule.eq_attrib, seq);
 			if (res) {
 				IPAERR_RL("failed read attrib eq\n");
@@ -1926,6 +2055,7 @@ static int ipa3_read_flt_hw(struct seq_file *seq, void *v)
 			}
 
 			IPA_DUMP_DBG_FILE_PUTS(seq, "\n");
+			ipa3_dump_l2_eq(&rules[rl].l2_eq, seq);
 			res = ipa3_attrib_dump_eq(&rules[rl].rule.eq_attrib, seq);
 			if (res) {
 				IPAERR_RL("failed read attrib eq\n");
@@ -1969,8 +2099,6 @@ static int ipa3_read_stats(struct seq_file *seq, void *v)
 		"ulso_wlan_pm_fail_pkts=%u\n"
 		"ulso_wlan_tx_fail_pkts=%u\n"
 		"ulso_eth_tx_fail_pkts=%u\n"
-		"dma_map_recycle=%u\n"
-		"dma_map_new=%u\n"
 		"tx_compl=%u\n"
 		"wan_rx=%u\n"
 		"stat_compl=%u\n"
@@ -2017,8 +2145,6 @@ static int ipa3_read_stats(struct seq_file *seq, void *v)
 		ipa3_ctx->stats.ulso_wlan_pm_fail_pkts,
 		ipa3_ctx->stats.ulso_wlan_tx_fail_pkts,
 		ipa3_ctx->stats.ulso_eth_tx_fail_pkts,
-		ipa3_ctx->stats.dma_map_recycle,
-		ipa3_ctx->stats.dma_map_new,
 		ipa3_ctx->stats.tx_pkts_compl,
 		ipa3_ctx->stats.rx_pkts,
 		ipa3_ctx->stats.stat_compl,
@@ -4250,13 +4376,15 @@ static ssize_t ipa3_rc_status(struct file *file, char __user *buf,
 			break;
 	}
 
-	mutex_lock(&rc_ctx->rc_lock);
-	list_for_each_entry(wlan_intf, &ipa_rc_wlan_info.head, link) {
-		IPAERR("name: %s, msg_type: %u, metadata: %x, mask: %x, hdl: %d\n",
-			wlan_intf->name, (unsigned int)wlan_intf->wlan_msg_type,
-			wlan_intf->metadata, wlan_intf->metadata_mask, wlan_intf->hdl);
+	if (rc_ctx) {
+		mutex_lock(&rc_ctx->rc_lock);
+		list_for_each_entry(wlan_intf, &ipa_rc_wlan_info.head, link) {
+			IPAERR("name: %s, msg_type: %u, metadata: %x, mask: %x, hdl: %d\n",
+				wlan_intf->name, (unsigned int)wlan_intf->wlan_msg_type,
+				wlan_intf->metadata, wlan_intf->metadata_mask, wlan_intf->hdl);
+		}
+		mutex_unlock(&rc_ctx->rc_lock);
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
 	return simple_read_from_buffer(buf, count, ppos, dbg_buff, nbytes);
 }
 
@@ -4949,7 +5077,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 		if (entry->address[1] | entry->address[2] | entry->address[3]) {
 			nbytes += scnprintf(dbg_buff + nbytes, IPA_MAX_MSG_LEN - nbytes,
 				"[%d] iface=%.*s(%u) IP=%pI6c"
-				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u\n"
+				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u client_vlan=%u\n"
 				"     lan2lan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n"
 				"     lan2wan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n",
 				idx++,
@@ -4959,6 +5087,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 				entry->mac_addr_t[2], entry->mac_addr_t[3],
 				entry->mac_addr_t[4], entry->mac_addr_t[5],
 				entry->vlan_id,
+				entry->client_vlan,
 				entry->lan2lan_info.rt_hdl,
 				entry->lan2lan_info.proc_ctx_hdl,
 				entry->lan2lan_info.hdr_hdl,
@@ -4974,7 +5103,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 		} else {
 			nbytes += scnprintf(dbg_buff + nbytes, IPA_MAX_MSG_LEN - nbytes,
 				"[%d] iface=%.*s(%u) IP=" IPA_IP_ADDR_DOT_FMT
-				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u\n"
+				" MAC=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u client_vlan=%u\n"
 				"     lan2lan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n"
 				"     lan2wan: rt=%u proc=%u hdr=%u ref=%d ctx_name=%.*s\n",
 				idx++,
@@ -4985,6 +5114,7 @@ static ssize_t ipa3_read_client_db(struct file *file, char __user *ubuf,
 				entry->mac_addr_t[2], entry->mac_addr_t[3],
 				entry->mac_addr_t[4], entry->mac_addr_t[5],
 				entry->vlan_id,
+				entry->client_vlan,
 				entry->lan2lan_info.rt_hdl,
 				entry->lan2lan_info.proc_ctx_hdl,
 				entry->lan2lan_info.hdr_hdl,
@@ -5148,7 +5278,14 @@ static ssize_t ipa3_read_ini_config(struct file *file, char __user *ubuf,
 		"ipa_wdi3_5g_holb_timeout = %u\n"
 		"wan_rx_ring_size = %u\n"
 		"lan_rx_ring_size = %u\n"
-		"disable_flow_control_mask = 0x%llx\n",
+		"disable_flow_control_mask = 0x%llx\n"
+		"ipa_napi_threaded = %d\n"
+		"ipa_napi_defer_hard_irqs = %d\n"
+		"ipa_napi_gro_flush_timeout = %ld\n"
+		"ipa_lan_coal_page_pool_sz_factor = %u\n"
+		"ipa_lan_coal_temp_pool_sz_factor = %u\n"
+		"ipa_lan_cmn_page_pool_sz_factor = %u\n"
+		"ipa_lan_cmn_temp_pool_sz_factor = %u\n",
 		res->use_vlan_eth_emac_config,
 		res->use_vlan_eth0_config,
 		res->use_vlan_eth1_config,
@@ -5178,7 +5315,14 @@ static ssize_t ipa3_read_ini_config(struct file *file, char __user *ubuf,
 		res->ipa_wdi3_5g_holb_timeout,
 		res->wan_rx_ring_size,
 		res->lan_rx_ring_size,
-		res->disable_flow_control_mask);
+		res->disable_flow_control_mask,
+		res->napi_threaded_ini,
+		res->napi_defer_hard_irqs_ini,
+		res->napi_gro_flush_timeout_ini,
+		res->ipa_lan_coal_page_pool_sz_factor,
+		res->ipa_lan_coal_temp_pool_sz_factor,
+		res->ipa_lan_cmn_page_pool_sz_factor,
+		res->ipa_lan_cmn_temp_pool_sz_factor);
 
 	if (nbytes == IPA_MAX_MSG_LEN - 1) {
 		IPAERR("ini_config output truncated\n");
@@ -5272,6 +5416,13 @@ static const struct ipa3_debugfs_file debugfs_files[] = {
 		"proc_ctx", IPA_READ_ONLY_MODE, NULL, {
 			.read = seq_read,
 			.open = ipa3_proc_ctx_open,
+			.llseek = seq_lseek,
+			.release = single_release,
+		}
+	}, {
+		"qos_rules", IPA_READ_ONLY_MODE, NULL, {
+			.read = seq_read,
+			.open = ipa3_qos_rules_open,
 			.llseek = seq_lseek,
 			.release = single_release,
 		}

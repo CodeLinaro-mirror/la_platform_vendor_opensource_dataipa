@@ -15,6 +15,13 @@
 #define IPA_TSP_EGR_EP_SIZE 12
 #define IPA_TSP_EGR_TC_SIZE 20
 
+/*
+ * QCTDD13332321: on IPA7 and later, periodic producer token additions do not
+ * update the most significant byte of the producer bucket. Producer bursts
+ * must fit in this many bits so the stale byte is never needed.
+ */
+#define IPA_TSP_PROD_BUCKET_WA_MAX_BITS 24
+
 
 void ipahal_tsp_fill_hw_ingr_tc(const struct ipa_ioc_tsp_ingress_class_params *input,
 	void *table, u8 index);

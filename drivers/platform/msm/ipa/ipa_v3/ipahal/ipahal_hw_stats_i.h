@@ -84,6 +84,18 @@ struct ipahal_stats_drop_hw {
 	u64 drop_packet_cnt:24;
 };
 
+/*
+ * IPA 7.0 extends the legacy 8-byte drop-stats entry to 16 bytes:
+ * the lower 64 bits keep the legacy drop byte/packet counters
+ * (same widths/order as ipahal_stats_drop_hw), the upper 64 bits
+ * add HOLB timer tracking.
+ */
+struct ipahal_stats_drop_hw_v7_0 {
+	struct ipahal_stats_drop_hw legacy;
+	u64 accumulated_holb_time:40;
+	u64 holb_timer_count:24;
+};
+
 struct ipahal_stats_nat_ct_hw {
 	/* Each packet-count word is [63:32] total, [31:0] cache hits. */
 	u64 num_pkts_cache_inbound:32;

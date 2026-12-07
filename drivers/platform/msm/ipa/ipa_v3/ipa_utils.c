@@ -8063,7 +8063,7 @@ static const struct ipa_ep_configuration ipa3_ep_mapping
 	[IPA_7_0][IPA_CLIENT_USB_PROD] = {
 			true,   IPA_v7_0_GROUP_UL,
 			true,
-			IPA_DPS_HPS_SEQ_TYPE_4_PKT_PROCESS_PASS_4TH_UCP_2ND_DRBIP,
+			IPA_DPS_HPS_SEQ_TYPE_3RD_PKT_PROCESS_PASS_NO_DEC_2ND_UCP,
 			QMB_MASTER_SELECT_DDR,
 			{ 0, 13, 8, 22, IPA_EE_AP, GSI_ESCAPE_BUF_ONLY, 0},
 			IPA_TX_INSTANCE_NA },
@@ -10441,8 +10441,8 @@ static struct ipa3_mem_partition ipa_7_0_mem_part = {
 	.stats_tethering_size = 0x1188,
 	.stats_fnr_ofst = 0x20370,
 	.stats_fnr_size = 0x11a8,
-	.ap_stats_drop_ofst = 0x21518,
-	.ap_stats_drop_size = 0x230,
+	.ap_stats_drop_ofst = 0x21520,
+	.ap_stats_drop_size = 0x210,
 	.nat_tbl_ofst = 0x217a0,
 	.nat_tbl_size = 0x0,
 	.ct_tbl_ofst = 0x217a0,
@@ -13555,6 +13555,82 @@ void ipa3_cal_ep_holb_scale_base_val(u32 tmr_val,
 
 }
 
+#ifdef CONFIG_IPA_HOLB_TIMER_WA_QCTDD14134050
+/* QCTDD14134050 affects IPA7 and later. Other EEs need an owner fix. */
+static bool ipa3_holb_program_order_required(u32 clnt_hdl)
+{
+	struct ipa3_ep_context *ep = &ipa3_ctx->ep[clnt_hdl];
+
+	return ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+		ep->valid && IPA_CLIENT_IS_CONS(ep->client) &&
+		ipa3_get_ee_by_client(ep->client) == IPA_EE_AP;
+}
+
+/*
+ * Clear the timer before disabling HOLB. A non-zero timer is programmed only
+ * after HOLB is enabled. Use a private config because callers can pass the
+ * saved endpoint HOLB config. The caller has validated the endpoint and the
+ * requested enable value. @tmr_mult converts tmr_val to microseconds (1000
+ * for millisecond callers, 1 for microsecond callers).
+ */
+static int ipa3_cfg_ep_holb_safe(u32 clnt_hdl,
+				 const struct ipa_ep_cfg_holb *ep_holb,
+				 u32 tmr_mult, bool save_cfg)
+{
+	struct ipa_ep_cfg_holb cfg = *ep_holb;
+	struct ipa_ep_cfg_holb zero_cfg = { 0 };
+	u32 time_us;
+	int res;
+
+	/* ipa3_process_timer_cfg() reads IPA_TIMERS_PULSE_GRAN_CFG. */
+	IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
+
+	if (cfg.en) {
+		/* IPA4.5+ builds the timer from scaled_time and pulse_generator. */
+		if (check_mul_overflow(cfg.tmr_val, tmr_mult, &time_us))
+			res = -ERANGE;
+		else
+			res = ipa3_process_timer_cfg(time_us,
+						     &cfg.pulse_generator,
+						     &cfg.scaled_time);
+		if (res) {
+			IPAERR("failed to process HOLB timer ep=%u tmr=%u: %d\n",
+			       clnt_hdl, cfg.tmr_val, res);
+			IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
+			return res;
+		}
+	}
+
+	/*
+	 * Clear the timer before disabling HOLB. IPA7 and later can enter the
+	 * unsafe state when HOLB is disabled while a non-zero timer is present.
+	 */
+	ipahal_write_reg_n_fields(IPA_ENDP_INIT_HOL_BLOCK_TIMER_n, clnt_hdl,
+				  &zero_cfg);
+	ipahal_write_reg_n_fields(IPA_ENDP_INIT_HOL_BLOCK_EN_n, clnt_hdl,
+				  &zero_cfg);
+	if (cfg.en) {
+		ipahal_write_reg_n_fields(IPA_ENDP_INIT_HOL_BLOCK_EN_n,
+					  clnt_hdl, &cfg);
+		/* IPA4.5 issue requires HOLB_EN to be written twice. */
+		ipahal_write_reg_n_fields(IPA_ENDP_INIT_HOL_BLOCK_EN_n,
+					  clnt_hdl, &cfg);
+		ipahal_write_reg_n_fields(IPA_ENDP_INIT_HOL_BLOCK_TIMER_n,
+					  clnt_hdl, &cfg);
+	} else {
+		cfg.en = IPA_HOLB_TMR_DIS;
+	}
+
+	if (save_cfg)
+		ipa3_ctx->ep[clnt_hdl].holb = cfg;
+
+	IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
+	IPADBG("cfg holb safe %u ep=%u tmr=%u scaled=%u gran=%u\n", cfg.en,
+	       clnt_hdl, cfg.tmr_val, cfg.scaled_time, cfg.pulse_generator);
+	return 0;
+}
+#endif
+
 /**
  * ipa3_cfg_ep_holb() - IPA end-point holb configuration
  *
@@ -13583,6 +13659,11 @@ int ipa3_cfg_ep_holb(u32 clnt_hdl, const struct ipa_ep_cfg_holb *ep_holb)
 		IPAERR("HOLB does not apply to IPA in EP %d\n", clnt_hdl);
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_IPA_HOLB_TIMER_WA_QCTDD14134050
+	if (ipa3_holb_program_order_required(clnt_hdl))
+		return ipa3_cfg_ep_holb_safe(clnt_hdl, ep_holb, 1000, true);
+#endif
 
 	ipa3_ctx->ep[clnt_hdl].holb = *ep_holb;
 
@@ -13669,6 +13750,11 @@ int ipa3_cfg_ep_holb_uS(u32 clnt_hdl, const struct ipa_ep_cfg_holb *ep_holb)
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_IPA_HOLB_TIMER_WA_QCTDD14134050
+	if (ipa3_holb_program_order_required(clnt_hdl))
+		return ipa3_cfg_ep_holb_safe(clnt_hdl, ep_holb, 1, true);
+#endif
+
 	ipa3_ctx->ep[clnt_hdl].holb = *ep_holb;
 
 	IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
@@ -13748,6 +13834,18 @@ int ipa3_force_cfg_ep_holb(u32 clnt_hdl,
 		IPAERR("bad parm.\n");
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_IPA_HOLB_TIMER_WA_QCTDD14134050
+	/* This path configures MHI QDSS even without a valid APPS endpoint. */
+	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+	    (ipa3_holb_program_order_required(clnt_hdl) ||
+	     (int)clnt_hdl == ipa_get_ep_mapping(IPA_CLIENT_MHI_QDSS_CONS))) {
+		if (ep_holb->en > 1)
+			return -EINVAL;
+		return ipa3_cfg_ep_holb_safe(clnt_hdl, ep_holb, 1000,
+					     false);
+	}
+#endif
 
 	IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
 
@@ -14502,7 +14600,8 @@ int ipa3_init_mem_partition(enum ipa_hw_type type)
 	IPA_MEM_PART(ap_stats_drop_ofst),
 		IPA_MEM_PART(ap_stats_drop_size));
 
-	if (IPA_MEM_PART(ap_stats_drop_ofst) & 7) {
+	if (IPA_MEM_PART(ap_stats_drop_ofst) &
+		(ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 ? 15 : 7)) {
 		IPAERR("AP DROP STATS OFST 0x%x is unaligned\n",
 			IPA_MEM_PART(ap_stats_drop_ofst));
 		return -ENODEV;
@@ -14512,7 +14611,8 @@ int ipa3_init_mem_partition(enum ipa_hw_type type)
 		IPA_MEM_PART(q6_stats_drop_ofst),
 		IPA_MEM_PART(q6_stats_drop_size));
 
-	if (IPA_MEM_PART(q6_stats_drop_ofst) & 7) {
+	if (IPA_MEM_PART(q6_stats_drop_ofst) &
+		(ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 ? 15 : 7)) {
 		IPAERR("Q6 DROP STATS OFST 0x%x is unaligned\n",
 			IPA_MEM_PART(q6_stats_drop_ofst));
 		return -ENODEV;
@@ -17005,8 +17105,6 @@ void ipa3_force_close_coal(
 int ipa3_suspend_apps_pipes(bool suspend)
 {
 	int res, i;
-	struct ipa_ep_cfg_holb holb_cfg;
-	int odl_ep_idx;
 
 	/* Suspend/resume v2x pipes first, applicable for PVM only and GVM. */
 	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_V2X_CONS, suspend);
@@ -17089,24 +17187,6 @@ int ipa3_suspend_apps_pipes(bool suspend)
 	res = _ipa_suspend_resume_pipe(IPA_CLIENT_ODL_DPL_CONS, suspend);
 	if (res == -EAGAIN) {
 		goto undo_odl_cons;
-	}
-
-	odl_ep_idx = ipa_get_ep_mapping(IPA_CLIENT_ODL_DPL_CONS);
-	if (odl_ep_idx != IPA_EP_NOT_ALLOCATED && ipa3_ctx->ep[odl_ep_idx].valid) {
-		memset(&holb_cfg, 0, sizeof(holb_cfg));
-		if (suspend)
-			holb_cfg.en = 0;
-		else
-			holb_cfg.en = 1;
-
-		ipahal_write_reg_n_fields(IPA_ENDP_INIT_HOL_BLOCK_EN_n,
-				odl_ep_idx, &holb_cfg);
-		/* IPA4.5 issue requires HOLB_EN to be written twice */
-		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5 && holb_cfg.en)
-			ipahal_write_reg_n_fields(
-					IPA_ENDP_INIT_HOL_BLOCK_EN_n,
-					odl_ep_idx, &holb_cfg);
-
 	}
 
 	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_CONS,

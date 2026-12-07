@@ -115,7 +115,8 @@ static int ipa_fltrt_generate_hw_rule_bdy_from_eq_5_5(
 static int ipa_fltrt_generate_hw_rule_bdy_from_eq_6_0(
 		const struct ipa_ipfltri_rule_eq *attrib, u8 **buf, bool ext_hdr);
 static int ipa_fltrt_generate_hw_rule_bdy_from_eq_7_0(const struct ipa_ipfltri_rule_eq *attrib,
-	u8 **rule_start, size_t header_size);
+	const struct ipa_rule_attrib *l2_attrib, u8 **rule_start, size_t header_size,
+	u32 *en_rule);
 static int ipa_flt_generate_eq_ip4(enum ipa_ip_type ip,
 		const struct ipa_rule_attrib *attrib,
 		struct ipa_ipfltri_rule_eq *eq_atrb);
@@ -149,7 +150,7 @@ static int ipa_flt_parse_hw_rule_ipav5_5(u8 *addr,
 static int ipa_flt_parse_hw_rule_ipav6_0(u8 *addr,
 	struct ipahal_flt_rule_entry *rule);
 static int ipa_flt_parse_hw_rule_ipav7_0(u8 *addr, struct ipahal_flt_rule_entry *rule);
-static int ipa_fltrt_generate_hw_rule_bdy_frag(u16 *en_rule,
+static int ipa_fltrt_generate_hw_rule_bdy_frag(u32 *en_rule,
 	const struct ipa_rule_attrib *attrib,
 	u8 **extra_wrds);
 
@@ -1328,6 +1329,12 @@ static int ipa_flt_gen_hw_rule_ipav7_0(struct ipahal_flt_rule_gen_params *params
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_IPA7_ETH_NON_IP_FLT_ASSERT_QCTDD12964189
+	WARN_ONCE(ipahal_ctx->hw_type >= IPA_HW_v7_0 &&
+		  params->rule->rule_type == IPA_FLT_RULE_TYPE_ETH_NON_IP,
+		  "QCTDD12964189: Missing workaround for Ethernet non-IP filtering rule with zero payload length\n");
+#endif
+
 	start = buf;
 	hdr = (struct ipa7_0_flt_rule_hw_hdr *)buf;
 	hdr->rt_tbl_idx = params->rt_tbl_idx;
@@ -1346,11 +1353,12 @@ static int ipa_flt_gen_hw_rule_ipav7_0(struct ipahal_flt_rule_gen_params *params
 	hdr->set_metadata = params->rule->set_metadata ? 0x1 : 0x0;
 
 	if (params->rule->eq_attrib_type) {
-		if (ipa_fltrt_generate_hw_rule_bdy_from_eq_7_0(&params->rule->eq_attrib, &buf, sizeof(*hdr))) {
+		en_rule = params->rule->eq_attrib.rule_eq_bitmap;
+		if (ipa_fltrt_generate_hw_rule_bdy_from_eq_7_0(&params->rule->eq_attrib,
+			&params->rule->attrib, &buf, sizeof(*hdr), &en_rule)) {
 			IPAHAL_ERR("fail to generate hw rule from eq\n");
 			return -EPERM;
 		}
-		en_rule = params->rule->eq_attrib.rule_eq_bitmap;
 	} else {
 		buf += sizeof(*hdr);
 		if (ipa_fltrt_generate_hw_rule_bdy_7_0(params->ipt, &params->rule->attrib,
@@ -1513,6 +1521,15 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 			[IPA_FL_EQ]			= 14,
 			[IPA_IS_FRAG]			= 15,
 			[IPA_IS_PURE_ACK]		= 0xFF,
+			/* IPA v7.0 native L2 equations - unsupported on this target */
+			[IPA_SRC_MAC_EQ] = 0xFF,
+			[IPA_DEST_MAC_EQ] = 0xFF,
+			[IPA_SRC_MAC_RANGE_EQ] = 0xFF,
+			[IPA_DEST_MAC_RANGE_EQ] = 0xFF,
+			[IPA_ETHERTYPE_RANGE_EQ] = 0xFF,
+			[IPA_S_TAG_EQ] = 0xFF,
+			[IPA_C_TAG_EQ] = 0xFF,
+			[IPA_DSA_TAG_EQ] = 0xFF,
 		},
 		IPA3_0_HW_RULE_PREFETCH_BUF_SIZE,
 	},
@@ -1560,6 +1577,15 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 			[IPA_FL_EQ]			= 14,
 			[IPA_IS_FRAG]			= 15,
 			[IPA_IS_PURE_ACK]		= 0xFF,
+			/* IPA v7.0 native L2 equations - unsupported on this target */
+			[IPA_SRC_MAC_EQ] = 0xFF,
+			[IPA_DEST_MAC_EQ] = 0xFF,
+			[IPA_SRC_MAC_RANGE_EQ] = 0xFF,
+			[IPA_DEST_MAC_RANGE_EQ] = 0xFF,
+			[IPA_ETHERTYPE_RANGE_EQ] = 0xFF,
+			[IPA_S_TAG_EQ] = 0xFF,
+			[IPA_C_TAG_EQ] = 0xFF,
+			[IPA_DSA_TAG_EQ] = 0xFF,
 		},
 		IPA3_0_HW_RULE_PREFETCH_BUF_SIZE,
 	},
@@ -1607,6 +1633,15 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 			[IPA_FL_EQ]			= 14,
 			[IPA_IS_FRAG]			= 15,
 			[IPA_IS_PURE_ACK]		= 0xFF,
+			/* IPA v7.0 native L2 equations - unsupported on this target */
+			[IPA_SRC_MAC_EQ] = 0xFF,
+			[IPA_DEST_MAC_EQ] = 0xFF,
+			[IPA_SRC_MAC_RANGE_EQ] = 0xFF,
+			[IPA_DEST_MAC_RANGE_EQ] = 0xFF,
+			[IPA_ETHERTYPE_RANGE_EQ] = 0xFF,
+			[IPA_S_TAG_EQ] = 0xFF,
+			[IPA_C_TAG_EQ] = 0xFF,
+			[IPA_DSA_TAG_EQ] = 0xFF,
 		},
 		IPA3_0_HW_RULE_PREFETCH_BUF_SIZE,
 	},
@@ -1654,6 +1689,15 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 			[IPA_FL_EQ]			= 14,
 			[IPA_IS_FRAG]			= 15,
 			[IPA_IS_PURE_ACK]		= 0,
+			/* IPA v7.0 native L2 equations - unsupported on this target */
+			[IPA_SRC_MAC_EQ] = 0xFF,
+			[IPA_DEST_MAC_EQ] = 0xFF,
+			[IPA_SRC_MAC_RANGE_EQ] = 0xFF,
+			[IPA_DEST_MAC_RANGE_EQ] = 0xFF,
+			[IPA_ETHERTYPE_RANGE_EQ] = 0xFF,
+			[IPA_S_TAG_EQ] = 0xFF,
+			[IPA_C_TAG_EQ] = 0xFF,
+			[IPA_DSA_TAG_EQ] = 0xFF,
 		},
 		IPA3_0_HW_RULE_PREFETCH_BUF_SIZE,
 	},
@@ -1701,6 +1745,15 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 			[IPA_FL_EQ] = 14,
 			[IPA_IS_FRAG] = 15,
 			[IPA_IS_PURE_ACK] = 0,
+			/* IPA v7.0 native L2 equations - unsupported on this target */
+			[IPA_SRC_MAC_EQ] = 0xFF,
+			[IPA_DEST_MAC_EQ] = 0xFF,
+			[IPA_SRC_MAC_RANGE_EQ] = 0xFF,
+			[IPA_DEST_MAC_RANGE_EQ] = 0xFF,
+			[IPA_ETHERTYPE_RANGE_EQ] = 0xFF,
+			[IPA_S_TAG_EQ] = 0xFF,
+			[IPA_C_TAG_EQ] = 0xFF,
+			[IPA_DSA_TAG_EQ] = 0xFF,
 		},
 		IPA3_0_HW_RULE_PREFETCH_BUF_SIZE,
 	},
@@ -1748,6 +1801,15 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 				[IPA_FL_EQ] = 14,
 				[IPA_IS_FRAG] = 15,
 				[IPA_IS_PURE_ACK] = 0,
+				/* IPA v7.0 native L2 equations - unsupported on this target */
+				[IPA_SRC_MAC_EQ] = 0xFF,
+				[IPA_DEST_MAC_EQ] = 0xFF,
+				[IPA_SRC_MAC_RANGE_EQ] = 0xFF,
+				[IPA_DEST_MAC_RANGE_EQ] = 0xFF,
+				[IPA_ETHERTYPE_RANGE_EQ] = 0xFF,
+				[IPA_S_TAG_EQ] = 0xFF,
+				[IPA_C_TAG_EQ] = 0xFF,
+				[IPA_DSA_TAG_EQ] = 0xFF,
 			},
 	},
 
@@ -1794,6 +1856,15 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 				[IPA_FL_EQ] = 14,
 				[IPA_IS_FRAG] = 15,
 				[IPA_IS_PURE_ACK] = 0,
+				/* IPA v7.0 native L2 equations - unsupported on this target */
+				[IPA_SRC_MAC_EQ] = 0xFF,
+				[IPA_DEST_MAC_EQ] = 0xFF,
+				[IPA_SRC_MAC_RANGE_EQ] = 0xFF,
+				[IPA_DEST_MAC_RANGE_EQ] = 0xFF,
+				[IPA_ETHERTYPE_RANGE_EQ] = 0xFF,
+				[IPA_S_TAG_EQ] = 0xFF,
+				[IPA_C_TAG_EQ] = 0xFF,
+				[IPA_DSA_TAG_EQ] = 0xFF,
 			},
 			IPA3_0_HW_RULE_PREFETCH_BUF_SIZE,
 	},
@@ -1841,21 +1912,41 @@ static struct ipahal_fltrt_obj ipahal_fltrt_objs[IPA_HW_MAX] = {
 				[IPA_FL_EQ] = 14,
 				[IPA_IS_FRAG] = 15,
 				[IPA_IS_PURE_ACK] = 0,
+				/* IPA v7.0 native L2 equations (HPG Table 2-14) */
+				[IPA_SRC_MAC_EQ] = 16,
+				[IPA_DEST_MAC_EQ] = 17,
+				[IPA_SRC_MAC_RANGE_EQ] = 18,
+				[IPA_DEST_MAC_RANGE_EQ] = 19,
+				[IPA_ETHERTYPE_RANGE_EQ] = 20,
+				[IPA_S_TAG_EQ] = 21,
+				[IPA_C_TAG_EQ] = 22,
+				[IPA_DSA_TAG_EQ] = 23,
 			},
 			IPA3_0_HW_RULE_PREFETCH_BUF_SIZE,
 	},
 
 };
 
-static int ipa_fltrt_generate_hw_rule_bdy_frag(u16 *en_rule,
+static int ipa_fltrt_generate_hw_rule_bdy_frag(u32 *en_rule,
 	const struct ipa_rule_attrib *attrib,
 	u8 **extra_wrds)
 {
 	struct ipahal_fltrt_obj *obj;
+	u16 en_rule16 = (u16)*en_rule;
+	int rc;
 
 	obj = &ipahal_fltrt_objs[ipahal_ctx->hw_type];
 
-	return obj->flt_generate_hw_frag_rule_extra(en_rule, attrib, extra_wrds);
+	/*
+	 * The per-version frag-extra callback works on a u16 en_rule (it only
+	 * ever touches EQ bits 0-15). Bridge to it with a u16 view and fold the
+	 * result back, preserving any high bits (16-23) already set by the
+	 * v7.0+ native L2 equations.
+	 */
+	rc = obj->flt_generate_hw_frag_rule_extra(&en_rule16, attrib, extra_wrds);
+	*en_rule = (*en_rule & ~0xFFFFU) | en_rule16;
+
+	return rc;
 }
 
 static int ipa_flt_generate_eq(enum ipa_ip_type ipt,
@@ -1985,7 +2076,7 @@ static inline void ipa_fltrt_get_mac_data(const struct ipa_rule_attrib *attrib,
 	}
 }
 
-static int ipa_fltrt_generate_mac_hw_rule_bdy(u16 *en_rule,
+static int ipa_fltrt_generate_mac_hw_rule_bdy(u32 *en_rule,
 	const struct ipa_rule_attrib *attrib,
 	u8 *ofst_meq128, u8 **extra, u8 **rest)
 {
@@ -1994,6 +2085,14 @@ static int ipa_fltrt_generate_mac_hw_rule_bdy(u16 *en_rule,
 	const uint8_t *mac_addr_mask = NULL;
 	int i;
 	uint32_t attrib_mask;
+
+	/*
+	 * IPA v7.0+ parses the L2 header natively via the SRC_MAC_EQ/
+	 * DEST_MAC_EQ equations, emitted separately at their size-ordered
+	 * slot. The legacy offset-based MEQ128 encoding is skipped here.
+	 */
+	if (ipahal_ctx->hw_type >= IPA_HW_v7_0)
+		return 0;
 
 	for (i = 0; i < hweight_long(IPA_MAC_FLT_BITS); i++) {
 		switch (i) {
@@ -2044,10 +2143,18 @@ static int ipa_fltrt_generate_mac_hw_rule_bdy(u16 *en_rule,
 	return 0;
 }
 
-static inline int ipa_fltrt_generate_vlan_hw_rule_bdy(u16 *en_rule,
+static inline int ipa_fltrt_generate_vlan_hw_rule_bdy(u32 *en_rule,
 	const struct ipa_rule_attrib *attrib,
 	u8 *ofst_meq32, u8 **extra, u8 **rest)
 {
+	/*
+	 * IPA v7.0+ matches the VLAN tag natively via the C_TAG_EQ
+	 * equation, emitted separately at its size-ordered slot. The
+	 * legacy offset-based MEQ32 encoding is skipped here.
+	 */
+	if (ipahal_ctx->hw_type >= IPA_HW_v7_0)
+		return 0;
+
 	if (attrib->attrib_mask & IPA_FLT_VLAN_ID) {
 		uint32_t vlan_tag;
 
@@ -2070,7 +2177,109 @@ static inline int ipa_fltrt_generate_vlan_hw_rule_bdy(u16 *en_rule,
 	return 0;
 }
 
-static int ipa_fltrt_generate_hw_rule_bdy_ip4(u16 *en_rule,
+/*
+ * ipa_fltrt_gen_mac_eq_7_0() - write a single SRC/DEST_MAC_EQ large param
+ *  (IPA v7.0+). HPG Fig 32 layout, 8 bytes, little-endian:
+ *    byte0    : 8-bit Byte-MASK (bit i selects i-th MAC byte; bits 6-7 rsvd)
+ *    byte1    : reserved
+ *    byte2..7 : 48-bit MAC address
+ *  NOTE (verify on HW): byte-mask polarity (bit set == compare) and the MAC
+ *  byte order within bytes 2-7 are taken from Fig 32 and confirmed in step 5.
+ */
+static void ipa_fltrt_gen_mac_eq_7_0(u8 **rest,
+	const uint8_t mac_addr[ETH_ALEN],
+	const uint8_t mac_addr_mask[ETH_ALEN])
+{
+	u8 byte_mask = 0;
+	int i;
+
+	/*
+	 * HPG Fig 32 SRC/DEST_MAC_EQ 8B param: [byte0 Byte-MASK][byte1 rsvd]
+	 * [bytes2-7 48-bit ADDR]. ADDR is placed MSB-first (mac[5]..mac[0]) to
+	 * match how HW extracts the L2 MAC (same reversal the legacy MEQ128
+	 * path used); byte-mask bit i selects the i-th emitted ADDR byte, i.e.
+	 * mac_addr_mask[ETH_ALEN-1-i]. (Forward order did NOT match on HW.)
+	 */
+	for (i = 0; i < ETH_ALEN; i++)
+		if (mac_addr_mask[ETH_ALEN - 1 - i])
+			byte_mask |= BIT(i);
+
+	*rest = ipa_write_8(byte_mask, *rest);
+	*rest = ipa_write_8(0, *rest);
+	for (i = ETH_ALEN - 1; i >= 0; i--)
+		*rest = ipa_write_8(mac_addr[i], *rest);
+}
+
+/*
+ * ipa_fltrt_gen_l2_1x64b_eq_7_0() - emit the IPA v7.0+ native L2 equations
+ *  whose parameters occupy a single 64-bit (8 byte) line: SRC_MAC(16),
+ *  DEST_MAC(17) and C_TAG(22). These belong to the "single 64bit parameter"
+ *  size group and must be placed right after METADATA_COMPARE(9) and before
+ *  the <=32bit group (see IPAv71 6.17.9 / HPG Fig 32). Ordered by ascending
+ *  EQ number within the group: 16, 17, 22. No-op for < v7.0.
+ */
+static void ipa_fltrt_gen_l2_1x64b_eq_7_0(const struct ipa_rule_attrib *attrib,
+	u32 *en_rule, u8 **rest)
+{
+	if (ipahal_ctx->hw_type < IPA_HW_v7_0)
+		return;
+
+	if (attrib->attrib_mask & (IPA_FLT_MAC_SRC_ADDR_ETHER_II |
+		IPA_FLT_MAC_SRC_ADDR_802_3 | IPA_FLT_MAC_SRC_ADDR_802_1Q)) {
+		*en_rule |= IPA_GET_RULE_EQ_BIT_PTRN(IPA_SRC_MAC_EQ);
+		ipa_fltrt_gen_mac_eq_7_0(rest, attrib->src_mac_addr,
+			attrib->src_mac_addr_mask);
+		IPAHAL_DBG_LOW("SRC_MAC_EQ src_mac_addr:%pM\n",
+			attrib->src_mac_addr);
+	}
+
+	if (attrib->attrib_mask & (IPA_FLT_MAC_DST_ADDR_ETHER_II |
+		IPA_FLT_MAC_DST_ADDR_802_3 | IPA_FLT_MAC_DST_ADDR_802_1Q)) {
+		*en_rule |= IPA_GET_RULE_EQ_BIT_PTRN(IPA_DEST_MAC_EQ);
+		ipa_fltrt_gen_mac_eq_7_0(rest, attrib->dst_mac_addr,
+			attrib->dst_mac_addr_mask);
+		IPAHAL_DBG_LOW("DEST_MAC_EQ dst_mac_addr:%pM\n",
+			attrib->dst_mac_addr);
+	}
+
+	if (attrib->attrib_mask & IPA_FLT_VLAN_ID) {
+		u32 vlan_tag = (0x8100 << 16) | (attrib->vlan_id & 0xFFF);
+
+		*en_rule |= IPA_GET_RULE_EQ_BIT_PTRN(IPA_C_TAG_EQ);
+		/* C_TAG_EQ 8B param: [bytes0-3 MASK][bytes4-7 VALUE] (Fig 32) */
+		*rest = ipa_write_32(0xFFFF0FFF, *rest);
+		*rest = ipa_write_32(vlan_tag, *rest);
+		IPAHAL_DBG_LOW("C_TAG_EQ vlan_id:%x\n", attrib->vlan_id);
+	}
+}
+
+/*
+ * ipa_fltrt_gen_l2_le32b_eq_7_0() - emit the IPA v7.0+ native L2 equations
+ *  whose parameters are <=32bit: ETHERTYPE_RANGE(20). Placed after FL_EQ(14)
+ *  in the "<=32bit parameter" size group. No-op for < v7.0.
+ */
+static void ipa_fltrt_gen_l2_le32b_eq_7_0(const struct ipa_rule_attrib *attrib,
+	u32 *en_rule, u8 **rest)
+{
+	if (ipahal_ctx->hw_type < IPA_HW_v7_0)
+		return;
+
+	if (attrib->attrib_mask & IPA_FLT_MAC_ETHER_TYPE) {
+		*en_rule |= IPA_GET_RULE_EQ_BIT_PTRN(IPA_ETHERTYPE_RANGE_EQ);
+		/*
+		 * ETHERTYPE_RANGE_EQ <=32bit param: [bytes0-1 GREATER]
+		 * [bytes2-3 LESSER] (Fig 32); exact match => GREATER == LESSER.
+		 * ether_type written host-order to match the RANGE16 convention;
+		 * confirmed on HW in step 5.
+		 */
+		*rest = ipa_write_16(attrib->ether_type, *rest);
+		*rest = ipa_write_16(attrib->ether_type, *rest);
+		IPAHAL_DBG_LOW("ETHERTYPE_RANGE_EQ ether_type:%x\n",
+			attrib->ether_type);
+	}
+}
+
+static int ipa_fltrt_generate_hw_rule_bdy_ip4(u32 *en_rule,
 	const struct ipa_rule_attrib *attrib,
 	u8 **extra_wrds, u8 **rest_wrds)
 {
@@ -2142,7 +2351,8 @@ static int ipa_fltrt_generate_hw_rule_bdy_ip4(u16 *en_rule,
 		ofst_meq32++;
 	}
 
-	if (attrib->attrib_mask & IPA_FLT_MAC_ETHER_TYPE) {
+	if (ipahal_ctx->hw_type < IPA_HW_v7_0 &&
+		attrib->attrib_mask & IPA_FLT_MAC_ETHER_TYPE) {
 		if (IPA_IS_RAN_OUT_OF_EQ(ipa3_0_ofst_meq32, ofst_meq32)) {
 			IPAHAL_ERR("ran out of meq32 eq\n");
 			goto err;
@@ -2381,6 +2591,9 @@ static int ipa_fltrt_generate_hw_rule_bdy_ip4(u16 *en_rule,
 		rest = ipa_write_32(attrib->meta_data, rest);
 	}
 
+	/* IPA v7.0+ native L2 EQs sharing the single-64bit param group */
+	ipa_fltrt_gen_l2_1x64b_eq_7_0(attrib, en_rule, &rest);
+
 	if (attrib->ext_attrib_mask & IPA_FLT_EXT_MTU) {
 			if (IPA_IS_RAN_OUT_OF_EQ(ipa3_0_ihl_ofst_rng16,
 					ihl_ofst_rng16)) {
@@ -2464,6 +2677,9 @@ static int ipa_fltrt_generate_hw_rule_bdy_ip4(u16 *en_rule,
 		ihl_ofst_rng16++;
 	}
 
+	/* IPA v7.0+ native L2 EQs sharing the <=32bit param group */
+	ipa_fltrt_gen_l2_le32b_eq_7_0(attrib, en_rule, &rest);
+
 	if (ipahal_ctx->hw_type >= IPA_HW_v7_0 &&attrib->attrib_mask & IPA_FLT_PROTOCOL) {
 		*en_rule |= IPA_GET_RULE_EQ_BIT_PTRN(IPA_PROTOCOL_EQ);
 		extra = ipa_write_8(attrib->u.v4.protocol, extra);
@@ -2489,7 +2705,7 @@ done:
 	return rc;
 }
 
-static int ipa_fltrt_generate_hw_rule_bdy_ip6(u16 *en_rule,
+static int ipa_fltrt_generate_hw_rule_bdy_ip6(u32 *en_rule,
 	const struct ipa_rule_attrib *attrib,
 	u8 **extra_wrds, u8 **rest_wrds)
 {
@@ -2614,7 +2830,8 @@ static int ipa_fltrt_generate_hw_rule_bdy_ip6(u16 *en_rule,
 		}
 	}
 
-	if (attrib->attrib_mask & IPA_FLT_MAC_ETHER_TYPE) {
+	if (ipahal_ctx->hw_type < IPA_HW_v7_0 &&
+		attrib->attrib_mask & IPA_FLT_MAC_ETHER_TYPE) {
 		if (IPA_IS_RAN_OUT_OF_EQ(ipa3_0_ofst_meq32, ofst_meq32)) {
 			IPAHAL_ERR("ran out of meq32 eq\n");
 			goto err;
@@ -2931,6 +3148,9 @@ static int ipa_fltrt_generate_hw_rule_bdy_ip6(u16 *en_rule,
 		rest = ipa_write_32(attrib->meta_data, rest);
 	}
 
+	/* IPA v7.0+ native L2 EQs sharing the single-64bit param group */
+	ipa_fltrt_gen_l2_1x64b_eq_7_0(attrib, en_rule, &rest);
+
 	if (attrib->attrib_mask & IPA_FLT_SRC_PORT) {
 		if (IPA_IS_RAN_OUT_OF_EQ(ipa3_0_ihl_ofst_rng16,
 				ihl_ofst_rng16)) {
@@ -3026,6 +3246,9 @@ static int ipa_fltrt_generate_hw_rule_bdy_ip6(u16 *en_rule,
 			rest);
 	}
 
+	/* IPA v7.0+ native L2 EQs sharing the <=32bit param group */
+	ipa_fltrt_gen_l2_le32b_eq_7_0(attrib, en_rule, &rest);
+
 	if (ipahal_ctx->hw_type >= IPA_HW_v7_0 && attrib->attrib_mask & IPA_FLT_NEXT_HDR) {
 		*en_rule |= IPA_GET_RULE_EQ_BIT_PTRN(IPA_PROTOCOL_EQ);
 		extra = ipa_write_8(attrib->u.v6.next_hdr, extra);
@@ -3070,6 +3293,7 @@ static int ipa_fltrt_generate_hw_rule_bdy(enum ipa_ip_type ipt,
 {
 	int sz;
 	int rc = 0;
+	u32 en_rule32 = *en_rule;
 	u8 *extra_wrd_buf;
 	u8 *rest_wrd_buf;
 	u8 *extra_wrd_start;
@@ -3109,7 +3333,7 @@ static int ipa_fltrt_generate_hw_rule_bdy(enum ipa_ip_type ipt,
 	}
 
 	if (ipt == IPA_IP_v4) {
-		if (ipa_fltrt_generate_hw_rule_bdy_ip4(en_rule, attrib,
+		if (ipa_fltrt_generate_hw_rule_bdy_ip4(&en_rule32, attrib,
 			&extra_wrd_i, &rest_wrd_i)) {
 			IPAHAL_ERR_RL("failed to build ipv4 hw rule\n");
 			rc = -EPERM;
@@ -3117,7 +3341,7 @@ static int ipa_fltrt_generate_hw_rule_bdy(enum ipa_ip_type ipt,
 		}
 
 	} else if (ipt == IPA_IP_v6) {
-		if (ipa_fltrt_generate_hw_rule_bdy_ip6(en_rule, attrib,
+		if (ipa_fltrt_generate_hw_rule_bdy_ip6(&en_rule32, attrib,
 			&extra_wrd_i, &rest_wrd_i)) {
 			IPAHAL_ERR_RL("failed to build ipv6 hw rule\n");
 			rc = -EPERM;
@@ -3127,6 +3351,13 @@ static int ipa_fltrt_generate_hw_rule_bdy(enum ipa_ip_type ipt,
 		IPAHAL_ERR_RL("unsupported ip %d\n", ipt);
 		goto fail_err_check;
 	}
+
+	/*
+	 * pre-v7.0 targets never set EQ bits 16-31 (their eq_bitfield
+	 * entries are 0xFF), so folding the u32 back into the u16 en_rule
+	 * is lossless and keeps the generated output byte-identical.
+	 */
+	*en_rule = (u16)en_rule32;
 
 	/*
 	 * default "rule" means no attributes set -> map to
@@ -3178,6 +3409,7 @@ static int ipa_fltrt_generate_hw_rule_bdy_5_5(enum ipa_ip_type ipt,
 {
 	int sz;
 	int rc = 0;
+	u32 en_rule32 = *en_rule;
 	u8 *extra_wrd_buf;
 	u8 *rest_wrd_buf;
 	u8 *extra_wrd_start;
@@ -3217,7 +3449,7 @@ static int ipa_fltrt_generate_hw_rule_bdy_5_5(enum ipa_ip_type ipt,
 	}
 
 	if (ipt == IPA_IP_v4) {
-		if (ipa_fltrt_generate_hw_rule_bdy_ip4(en_rule, attrib,
+		if (ipa_fltrt_generate_hw_rule_bdy_ip4(&en_rule32, attrib,
 			&extra_wrd_i, &rest_wrd_i)) {
 			IPAHAL_ERR_RL("failed to build ipv4 hw rule\n");
 			rc = -EPERM;
@@ -3225,7 +3457,7 @@ static int ipa_fltrt_generate_hw_rule_bdy_5_5(enum ipa_ip_type ipt,
 		}
 
 	} else if (ipt == IPA_IP_v6) {
-		if (ipa_fltrt_generate_hw_rule_bdy_ip6(en_rule, attrib,
+		if (ipa_fltrt_generate_hw_rule_bdy_ip6(&en_rule32, attrib,
 			&extra_wrd_i, &rest_wrd_i)) {
 			IPAHAL_ERR_RL("failed to build ipv6 hw rule\n");
 			rc = -EPERM;
@@ -3235,6 +3467,13 @@ static int ipa_fltrt_generate_hw_rule_bdy_5_5(enum ipa_ip_type ipt,
 		IPAHAL_ERR_RL("unsupported ip %d\n", ipt);
 		goto fail_err_check;
 	}
+
+	/*
+	 * pre-v7.0 targets never set EQ bits 16-31 (their eq_bitfield
+	 * entries are 0xFF), so folding the u32 back into the u16 en_rule
+	 * is lossless and keeps the generated output byte-identical.
+	 */
+	*en_rule = (u16)en_rule32;
 
 	/*
 	 * default "rule" means no attributes set -> map to
@@ -3300,6 +3539,9 @@ static size_t calculate_mac_hw_rule_body_extra_words_size(u32 *en_rule, u8 *ofst
 static inline size_t calculate_vlan_hw_rule_body_extra_words_size(
 	const struct ipa_rule_attrib *attrib, u8 *ofst_meq32)
 {
+	if (ipahal_ctx->hw_type >= IPA_HW_v7_0)
+		return 0;
+
 	if (attrib->attrib_mask & IPA_FLT_VLAN_ID) {
 		if (IPA_IS_RAN_OUT_OF_EQ(ipa3_0_ofst_meq32, *ofst_meq32)) {
 			return 0;
@@ -3340,7 +3582,8 @@ static size_t calculate_extra_words_size(u32 *en_rule, const struct ipa_rule_att
 		extra_words_size++;
 	}
 
-	if (attrib->attrib_mask & IPA_MAC_FLT_BITS) {
+	if (ipahal_ctx->hw_type < IPA_HW_v7_0 &&
+		attrib->attrib_mask & IPA_MAC_FLT_BITS) {
 		extra_words_size += calculate_mac_hw_rule_body_extra_words_size(
 			en_rule, &ofst_meq128);
 	}
@@ -3369,7 +3612,8 @@ static size_t calculate_extra_words_size(u32 *en_rule, const struct ipa_rule_att
 		ofst_meq32++;
 	}
 
-	if (attrib->attrib_mask & IPA_FLT_MAC_ETHER_TYPE) {
+	if (ipahal_ctx->hw_type < IPA_HW_v7_0 &&
+		attrib->attrib_mask & IPA_FLT_MAC_ETHER_TYPE) {
 		if (IPA_IS_RAN_OUT_OF_EQ(ipa3_0_ofst_meq32, ofst_meq32)) {
 			return 0;
 		}
@@ -3555,7 +3799,7 @@ static int ipa_fltrt_generate_hw_rule_bdy_7_0(enum ipa_ip_type ipt,
 	rest_wrd_i = rest_wrd_start;
 
 	if (ipt == IPA_IP_v4) {
-		if (ipa_fltrt_generate_hw_rule_bdy_ip4((u16 *)en_rule, attrib,
+		if (ipa_fltrt_generate_hw_rule_bdy_ip4(en_rule, attrib,
 			&extra_wrd_i, &rest_wrd_i)) {
 			IPAHAL_ERR_RL("failed to build ipv4 hw rule\n");
 			rc = -EPERM;
@@ -3563,7 +3807,7 @@ static int ipa_fltrt_generate_hw_rule_bdy_7_0(enum ipa_ip_type ipt,
 		}
 
 	} else if (ipt == IPA_IP_v6) {
-		if (ipa_fltrt_generate_hw_rule_bdy_ip6((u16 *)en_rule, attrib,
+		if (ipa_fltrt_generate_hw_rule_bdy_ip6(en_rule, attrib,
 			&extra_wrd_i, &rest_wrd_i)) {
 			IPAHAL_ERR_RL("failed to build ipv6 hw rule\n");
 			rc = -EPERM;
@@ -4177,7 +4421,8 @@ static int ipa_fltrt_generate_hw_rule_bdy_from_eq_6_0(
 }
 
 static int ipa_fltrt_generate_hw_rule_bdy_from_eq_7_0(const struct ipa_ipfltri_rule_eq *attrib,
-	u8 **rule_start, size_t header_size)
+	const struct ipa_rule_attrib *l2_attrib, u8 **rule_start, size_t header_size,
+	u32 *en_rule)
 {
 	uint8_t num_offset_meq_32 = attrib->num_offset_meq_32;
 	uint8_t num_ihl_offset_range_16 = attrib->num_ihl_offset_range_16;
@@ -4224,6 +4469,24 @@ static int ipa_fltrt_generate_hw_rule_bdy_from_eq_7_0(const struct ipa_ipfltri_r
 	if (attrib->metadata_meq32_present) {
 		large_params = ipa_write_32(attrib->metadata_meq32.mask, large_params);
 		large_params = ipa_write_32(attrib->metadata_meq32.value, large_params);
+	}
+
+	/*
+	 * IPA v7.0+ native L2 C_TAG_EQ (VLAN) sits in the single-64bit param
+	 * group, right after METADATA_COMPARE (same size-ordered slot as the
+	 * attrib-direct path and the parser). eq_attrib has no C_TAG field, so
+	 * the VLAN id comes from the rule's attrib; the legacy offset_meq_32
+	 * VLAN encoding is gated off for v7.0 in ipa_flt_generat_vlan_eq.
+	 */
+	if (ipahal_ctx->hw_type >= IPA_HW_v7_0 && l2_attrib &&
+		(l2_attrib->attrib_mask & IPA_FLT_VLAN_ID)) {
+		u32 vlan_tag = (0x8100 << 16) | (l2_attrib->vlan_id & 0xFFF);
+
+		*en_rule |= IPA_GET_RULE_EQ_BIT_PTRN(IPA_C_TAG_EQ);
+		/* C_TAG_EQ 8B param: [bytes0-3 MASK][bytes4-7 VALUE] (HPG Fig 32) */
+		large_params = ipa_write_32(0xFFFF0FFF, large_params);
+		large_params = ipa_write_32(vlan_tag, large_params);
+		IPAHAL_DBG_LOW("C_TAG_EQ vlan_id:%x\n", l2_attrib->vlan_id);
 	}
 
 	for (i = 0; i < num_ihl_offset_range_16; i++) {
@@ -4347,6 +4610,15 @@ static inline int ipa_flt_generat_vlan_eq(
 	const struct ipa_rule_attrib *attrib, u16 *en_rule, u8 *ofst_meq32,
 	struct ipa_ipfltri_rule_eq *eq_atrb)
 {
+	/*
+	 * IPA v7.0+ matches the VLAN tag natively via the C_TAG_EQ equation,
+	 * emitted in the eq-form serializer (bdy_from_eq_7_0) from the rule's
+	 * attrib. Skip the legacy offset_meq_32 encoding here so the two don't
+	 * both fire.
+	 */
+	if (ipahal_ctx->hw_type >= IPA_HW_v7_0)
+		return 0;
+
 	if (attrib->attrib_mask & IPA_FLT_VLAN_ID) {
 		uint32_t vlan_tag;
 
@@ -5453,7 +5725,8 @@ static int ipa_fltrt_parse_hw_rule_eq(u8 *addr, u32 hdr_sz,
 }
 
 static int ipa_fltrt_parse_hw_rule_eq_v7_0(u8 *addr, u32 header_size,
-	struct ipa_ipfltri_rule_eq *atrb, u32 *rule_size)
+	struct ipa_ipfltri_rule_eq *atrb, u32 full_en_rule, u32 *rule_size,
+	struct ipahal_l2_eq_info *l2_eq)
 {
 	u32 eq_bitmap;
 	int extra_bytes;
@@ -5466,6 +5739,9 @@ static int ipa_fltrt_parse_hw_rule_eq_v7_0(u8 *addr, u32 header_size,
 			addr, atrb, rule_size);
 		return -EINVAL;
 	}
+
+	if (l2_eq)
+		l2_eq->en_rule = full_en_rule;
 
 	eq_bitmap = atrb->rule_eq_bitmap;
 
@@ -5558,6 +5834,24 @@ static int ipa_fltrt_parse_hw_rule_eq_v7_0(u8 *addr, u32 header_size,
 			atrb->offset_meq_128[1].value[i] = *large_params++;
 	}
 
+	/*
+	 * IPA v7.0+ native L2 equations, 2x64bit parameter group (placed right
+	 * after the MEQ128 group per IPAv71 6.17.9 / HPG Fig 32). Not generated
+	 * by this driver today, but consumed here so rule_size stays exact if
+	 * present: SRC_MAC_RANGE(18)/DEST_MAC_RANGE(19) = 48b MIN + 48b MAX
+	 * (2x8B); DSA_TAG(23) = 64b MASK + 64b VALUE (2x8B). Values are not
+	 * decoded (no UAPI eq_attrib field exists for them).
+	 */
+	if (IPA_IS_RULE_EQ_VALID(IPA_SRC_MAC_RANGE_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_SRC_MAC_RANGE_EQ)))
+		large_params += 16;
+	if (IPA_IS_RULE_EQ_VALID(IPA_DEST_MAC_RANGE_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_DEST_MAC_RANGE_EQ)))
+		large_params += 16;
+	if (IPA_IS_RULE_EQ_VALID(IPA_DSA_TAG_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_DSA_TAG_EQ)))
+		large_params += 16;
+
 	if (atrb->num_offset_meq_32 > 0) {
 		atrb->offset_meq_32[0].offset = *extra_words++;
 		atrb->offset_meq_32[0].mask = *((u32 *)large_params);
@@ -5595,6 +5889,39 @@ static int ipa_fltrt_parse_hw_rule_eq_v7_0(u8 *addr, u32 header_size,
 		large_params += 4;
 	}
 
+	/*
+	 * IPA v7.0+ native L2 equations, single-64bit parameter group (placed
+	 * right after METADATA_COMPARE per IPAv71 6.17.9 / HPG Fig 32):
+	 * SRC_MAC(16), DEST_MAC(17), S_TAG(21), C_TAG(22), each an 8B line.
+	 * Consumed to keep rule_size exact. S_TAG/C_TAG are additionally
+	 * decoded into l2_eq for dump purposes (no UAPI eq_attrib field
+	 * exists for them); SRC_MAC/DEST_MAC are skipped only.
+	 */
+	if (IPA_IS_RULE_EQ_VALID(IPA_SRC_MAC_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_SRC_MAC_EQ)))
+		large_params += 8;
+	if (IPA_IS_RULE_EQ_VALID(IPA_DEST_MAC_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_DEST_MAC_EQ)))
+		large_params += 8;
+	if (IPA_IS_RULE_EQ_VALID(IPA_S_TAG_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_S_TAG_EQ))) {
+		if (l2_eq) {
+			l2_eq->s_tag_present = true;
+			l2_eq->s_tag_mask = *((u32 *)large_params);
+			l2_eq->s_tag_value = *((u32 *)(large_params + 4));
+		}
+		large_params += 8;
+	}
+	if (IPA_IS_RULE_EQ_VALID(IPA_C_TAG_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_C_TAG_EQ))) {
+		if (l2_eq) {
+			l2_eq->c_tag_present = true;
+			l2_eq->c_tag_mask = *((u32 *)large_params);
+			l2_eq->c_tag_value = *((u32 *)(large_params + 4));
+		}
+		large_params += 8;
+	}
+
 	if (atrb->num_ihl_offset_range_16 > 0) {
 		atrb->ihl_offset_range_16[0].offset = *extra_words++;
 		atrb->ihl_offset_range_16[0].range_high = *((u16 *)large_params);
@@ -5627,6 +5954,16 @@ static int ipa_fltrt_parse_hw_rule_eq_v7_0(u8 *addr, u32 header_size,
 		atrb->fl_eq &= 0xfffff;
 		large_params += 4;
 	}
+
+	/*
+	 * IPA v7.0+ native L2 equations, <=32bit parameter group (placed right
+	 * after FL_EQ per IPAv71 6.17.9 / HPG Fig 32): ETHERTYPE_RANGE(20) =
+	 * 16b GREATER + 16b LESSER (4B). Consumed to keep rule_size exact;
+	 * value is not decoded (no UAPI eq_attrib field exists for it).
+	 */
+	if (IPA_IS_RULE_EQ_VALID(IPA_ETHERTYPE_RANGE_EQ) &&
+		(full_en_rule & IPA_GET_RULE_EQ_BIT_PTRN(IPA_ETHERTYPE_RANGE_EQ)))
+		large_params += 4;
 
 	if (atrb->protocol_eq_present)
 		atrb->protocol_eq = *extra_words++;
@@ -5919,9 +6256,15 @@ static int ipa_rt_parse_hw_rule_ipav7_0(u8 *addr, struct ipahal_rt_rule_entry *r
 	rule->hpc_fetch_len = rule_hdr->hpc_fetch_len;
 	rule->rule_type = rule_hdr->rule_type;
 
-	atrb->rule_eq_bitmap = rule_hdr->en_rule & 0xFFFF; // todo: handle ipa7 added bits
+	/*
+	 * The UAPI rule_eq_bitmap is 16-bit and holds the legacy EQ0-15 bits;
+	 * the full 32-bit en_rule (incl. v7.0+ L2 EQ bits 16-23) is threaded
+	 * separately so the eq parser can account for the new large params.
+	 */
+	atrb->rule_eq_bitmap = rule_hdr->en_rule & 0xFFFF;
 
-	return ipa_fltrt_parse_hw_rule_eq_v7_0(addr, sizeof(*rule_hdr), atrb, &rule->rule_size);
+	return ipa_fltrt_parse_hw_rule_eq_v7_0(addr, sizeof(*rule_hdr), atrb,
+		rule_hdr->en_rule, &rule->rule_size, NULL);
 }
 
 static int ipa_flt_parse_hw_rule(u8 *addr, struct ipahal_flt_rule_entry *rule)
@@ -6290,10 +6633,15 @@ static int ipa_flt_parse_hw_rule_ipav7_0(u8 *addr, struct ipahal_flt_rule_entry 
 	rule->rule.esp_after_udp = rule_hdr->esp_after_udp;
 	rule->rule.rule_type = rule_hdr->rule_type;
 
-	atrb->rule_eq_bitmap = rule_hdr->en_rule & 0xFFFF; // todo: handle ipa7 added bits
+	/*
+	 * The UAPI rule_eq_bitmap is 16-bit and holds the legacy EQ0-15 bits;
+	 * the full 32-bit en_rule (incl. v7.0+ L2 EQ bits 16-23) is threaded
+	 * separately so the eq parser can account for the new large params.
+	 */
+	atrb->rule_eq_bitmap = rule_hdr->en_rule & 0xFFFF;
 	rule->rule.eq_attrib_type = 1;
 	return ipa_fltrt_parse_hw_rule_eq_v7_0(addr, sizeof(*rule_hdr),
-		atrb, &rule->rule_size);
+		atrb, rule_hdr->en_rule, &rule->rule_size, &rule->l2_eq);
 }
 
 /*

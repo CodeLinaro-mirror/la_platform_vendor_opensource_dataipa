@@ -799,6 +799,7 @@ end:
 int ipa_ipv6ct_add_rule(uint32_t table_handle, const ipa_ipv6ct_rule* user_rule, uint32_t* rule_handle)
 {
 	int ret;
+	uint32_t encoded_table_handle = table_handle;
 	struct ipa_ct_cache*           ct_cache_ptr;
 	struct ipa_ct_ip6_table_cache* ct_table;
 	enum ipa3_nat_mem_in            nmi;
@@ -817,30 +818,6 @@ int ipa_ipv6ct_add_rule(uint32_t table_handle, const ipa_ipv6ct_rule* user_rule,
 
 	IPADBG("Passed Table handle: 0x%x\n", table_handle);
 
-	ct_cache_ptr = &ipv6_ct_cache[nmi];
-
-	ct_table = &ct_cache_ptr->ip6_tbl[table_handle - 1];
-
-    if (ct_cache_ptr->ipa_desc->ver >= IPA_HW_v7_0) {
-        ipa_ipv6ct_rule_v2 clnt_rule_v2;
-
-        memset(&clnt_rule_v2, 0, sizeof(clnt_rule_v2));
-
-        ret = copy_from_ipa_ipv6ct_rule_v1_to_v2(user_rule, &clnt_rule_v2);
-        if (ret) {
-            IPAERR("unable to copy from ipa_ipv6ct_rule_v1 to ipa_ipv6ct_rule_v2\n");
-            goto bail;
-        }
-
-        ret = ipa_ipv6ct_add_rule_v2(table_handle, &clnt_rule_v2, rule_handle);
-        if ( ret != 0 ) {
-            IPAERR("ipa_ipv6ct_add_rule_v2() fail\n");
-		    goto bail;
-        }
-
-        return 0;
-    }
-	
 	CT_BREAK_TBL_HDL(table_handle, nmi, table_handle);
 
 	if ( ! IPA_VALID_NAT_MEM_IN(nmi) ) {
@@ -859,7 +836,31 @@ int ipa_ipv6ct_add_rule(uint32_t table_handle, const ipa_ipv6ct_rule* user_rule,
 			table_handle, rule_handle, user_rule);
 		return -EINVAL;
 	}
-	IPADBG("Passed Table handle: 0x%x\n", table_handle);
+
+	ct_cache_ptr = &ipv6_ct_cache[nmi];
+
+	ct_table = &ct_cache_ptr->ip6_tbl[table_handle - 1];
+
+    if (ct_cache_ptr->ipa_desc->ver >= IPA_HW_v7_0) {
+        ipa_ipv6ct_rule_v2 clnt_rule_v2;
+
+        memset(&clnt_rule_v2, 0, sizeof(clnt_rule_v2));
+
+        ret = copy_from_ipa_ipv6ct_rule_v1_to_v2(user_rule, &clnt_rule_v2);
+        if (ret) {
+            IPAERR("unable to copy from ipa_ipv6ct_rule_v1 to ipa_ipv6ct_rule_v2\n");
+            return ret;
+        }
+
+        ret = ipa_ipv6ct_add_rule_v2(encoded_table_handle, &clnt_rule_v2, rule_handle);
+        if ( ret != 0 ) {
+            IPAERR("ipa_ipv6ct_add_rule_v2() fail\n");
+		    return ret;
+        }
+
+        return 0;
+    }
+
 
 	if (ct_cache_ptr->ipa_desc->ver < IPA_HW_v4_0)
 	{
@@ -1893,15 +1894,29 @@ static int ipa_ipv6ct_destroy_table(
 	IPADBG("\n");
 
 #ifdef CONFIG_ECM_CONVERGENCE
-	if (ct_cache_ptr->ipa_desc->ver >= IPA_HW_v7_0) {
-		ipa_ct_destroy_counter_idr(ct_table);
-	}
 	ret = ipa_mem_descriptor_delete(&ct_table->mem_desc);
 #else
 	ret = ipa_mem_descriptor_delete(&ct_table->mem_desc, ct_cache_ptr->ipa_desc->fd);
 #endif
-	if (ret)
+	if (ret) {
+#ifdef CONFIG_ECM_CONVERGENCE
+		/*
+		 * ipa_mem_descriptor_delete() invalidates the descriptor before
+		 * issuing the delete. Restore it so the table handle remains
+		 * retryable when the delete command fails.
+		 */
+		ct_table->mem_desc.valid = TRUE;
+#endif
 		IPAERR("unable to delete IPV6CT descriptor\n");
+#ifdef CONFIG_ECM_CONVERGENCE
+		return ret;
+#endif
+	}
+
+#ifdef CONFIG_ECM_CONVERGENCE
+	if (ct_cache_ptr->ipa_desc->ver >= IPA_HW_v7_0)
+		ipa_ct_destroy_counter_idr(ct_table);
+#endif
 
 	memset(ct_table, 0, sizeof(*ct_table));
 

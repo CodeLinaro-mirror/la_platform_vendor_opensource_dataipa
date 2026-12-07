@@ -87,6 +87,7 @@ int ipa_be_handle_wan_up(
 int ipa_be_handle_wan_down(
 	int pdn_iface,
 	int client_iface,
-	enum ipa_ip_type ip_type);
+	enum ipa_ip_type ip_type,
+	bool is_eth_bh_downlink);
 
 #endif /* _IPA_BE_FLT_MGMT_ */

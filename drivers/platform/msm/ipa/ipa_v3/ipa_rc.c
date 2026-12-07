@@ -801,13 +801,25 @@ int is_wlan_flt_rule_ordered(int pipe_num, struct ipa3_flt_tbl *tbl, enum ipa_ip
 void ipa_rc_detect_flt_order(struct ipa_rc_health_monitor *ipa_state_info, enum ipa_ip_type ip)
 {
 	int i, res;
+	u32 max_pipes;
 	struct ipa3_flt_tbl *tbl = NULL;
 	enum ipa_rc_state_err status = IPA_HEALTH_OK;
 	enum ipa_client_type client;
 
 	mutex_lock(&ipa3_ctx->lock);
 
-	for (i = 0; i < IPA_MAX_FLT_TBLS; i++) {
+	/*
+	 * IPA_MAX_FLT_TBLS is sized for the largest IPA variant (IPA7).
+	 * Cap at this target's actual pipe count so we don't repeatedly
+	 * ask ipa_is_ep_support_flt() about pipes that don't exist on
+	 * this HW version - every poll cycle would otherwise log a
+	 * "Bad pipe index" error for each nonexistent pipe.
+	 */
+	max_pipes = ipa3_get_max_num_pipes();
+	if (max_pipes > IPA_MAX_FLT_TBLS)
+		max_pipes = IPA_MAX_FLT_TBLS;
+
+	for (i = 0; i < max_pipes; i++) {
 		if (!ipa_is_ep_support_flt(i))
 			continue;
 
@@ -1118,13 +1130,14 @@ const struct attribute_group hm_attr_group = {
 };
 
 static struct kobject *ipa_kobj = NULL;
+static bool ipa_hm_group_added = false;
 
 int ipa_rc_init(void)
 {
 	int ret = -1, i;
 
-	/* Create sysfs kobj /sys/kernel/ipa */
-	ipa_kobj = kobject_create_and_add("ipa", kernel_kobj);
+	/* Shared with ipa_sysfs_init(); avoids a duplicate "ipa" kobject (-EEXIST). */
+	ipa_kobj = ipa_get_kobj();
 	if (!ipa_kobj) {
 		printk(KERN_ERR "Failed to create kobject 'ipa'\n");
 		return -ENOMEM;
@@ -1134,16 +1147,18 @@ int ipa_rc_init(void)
 	ret = sysfs_create_group(ipa_kobj, &hm_attr_group);
 	if (ret != 0) {
 		IPAERR("Fail to create health_monitor syfs attribute\n");
-		kobject_put(ipa_kobj);
+		ipa_put_kobj();
 		ipa_kobj = NULL;
 		return ret;
 	}
+	ipa_hm_group_added = true;
 
 	rc_ctx = kzalloc(sizeof(struct ipa_rc_wq_ctx), GFP_KERNEL);
 	if (!rc_ctx) {
 		IPAERR("failed to create rc work ctx\n");
 		sysfs_remove_group(ipa_kobj, &hm_attr_group);
-		kobject_put(ipa_kobj);
+		ipa_hm_group_added = false;
+		ipa_put_kobj();
 		ipa_kobj = NULL;
 		return -ENOMEM;
 	}
@@ -1155,7 +1170,8 @@ int ipa_rc_init(void)
 		kfree(rc_ctx);
 		rc_ctx = NULL;
 		sysfs_remove_group(ipa_kobj, &hm_attr_group);
-		kobject_put(ipa_kobj);
+		ipa_hm_group_added = false;
+		ipa_put_kobj();
 		ipa_kobj = NULL;
 		return -ENOMEM;
 	}
@@ -1205,9 +1221,15 @@ void ipa_rc_deinit(void)
 	}
 	mutex_unlock(&rc_ctx->rc_lock);
 
-	if(ipa_kobj) {
+	if (ipa_hm_group_added) {
 		sysfs_remove_group(ipa_kobj, &hm_attr_group);
-		kobject_put(ipa_kobj);
+		ipa_hm_group_added = false;
+	}
+
+	/* Freed once ipa_sysfs releases its reference too. */
+	if (ipa_kobj) {
+		ipa_put_kobj();
+		ipa_kobj = NULL;
 	}
 
 	if (rc_ctx) {

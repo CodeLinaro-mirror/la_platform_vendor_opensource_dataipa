@@ -144,12 +144,36 @@ struct ipahal_flt_rule_gen_params {
 };
 
 /*
+ * struct ipahal_l2_eq_info - v7.0+ native L2 equations decoded from H/W
+ * @en_rule: full 32-bit en_rule, so the L2 EQ bits (16-23) stay visible
+ * @c_tag_present: C_TAG_EQ (bit 22) is enabled on this rule
+ * @c_tag_mask: C_TAG_EQ compare mask
+ * @c_tag_value: C_TAG_EQ compare value (TPID:16 | pcp:3 dei:1 vid:12)
+ * @s_tag_present: S_TAG_EQ (bit 21) is enabled on this rule
+ * @s_tag_mask: S_TAG_EQ compare mask
+ * @s_tag_value: S_TAG_EQ compare value
+ *
+ * The UAPI struct ipa_ipfltri_rule_eq has no fields for these equations, so
+ * they are reported separately for debug/dump purposes only.
+ */
+struct ipahal_l2_eq_info {
+	u32 en_rule;
+	bool c_tag_present;
+	u32 c_tag_mask;
+	u32 c_tag_value;
+	bool s_tag_present;
+	u32 s_tag_mask;
+	u32 s_tag_value;
+};
+
+/*
  * struct ipahal_flt_rule_entry - Flt rule info parsed from H/W
  * @rule: Rule info
  * @priority: Rule priority
  * @id: Rule ID
  * @cnt_idx: stats counter index
  * @rule_size: Rule size in memory
+ * @l2_eq: v7.0+ native L2 equations (not representable in rule.eq_attrib)
  */
 struct ipahal_flt_rule_entry {
 	struct ipa_flt_rule_i rule;
@@ -157,6 +181,7 @@ struct ipahal_flt_rule_entry {
 	u32 id;
 	u16 cnt_idx;
 	u32 rule_size;
+	struct ipahal_l2_eq_info l2_eq;
 };
 
 /* Get the H/W table (flt/rt) header width */

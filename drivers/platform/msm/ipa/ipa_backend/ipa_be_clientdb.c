@@ -61,7 +61,8 @@ struct ipa_clientdb_mapping_instance *ipa_db_mappings = NULL;
 
 /*
  * Per-(pdn_iface, ip) catch-all route state for eth backhaul. One rule is
- * installed per WAN interface in WANRTBLv4/v6; refcount tracks flows.
+ * installed per WAN interface in WANRTBLv4 (v4) / COMRTBLv6 (v6); refcount
+ * tracks flows.
  * Keyed per-iface so multi-WAN backhauls each get their own lifecycle.
  */
 struct ipa_be_wan_catchall_state {
@@ -72,6 +73,7 @@ struct ipa_be_wan_catchall_state {
 	bool deleting;
 	bool installing;
 	uint32_t rt_hdl;
+	int hdr_hdl;		/* WAN L2 header, valid while installed */
 	uint32_t refcount;
 };
 static LIST_HEAD(ipa_be_wan_catchall_list);
@@ -145,9 +147,10 @@ int ipa_be_wan_catchall_acquire(int pdn_iface, enum ipa_ip_type ip)
 }
 
 void ipa_be_wan_catchall_install_done(int pdn_iface, enum ipa_ip_type ip,
-				      uint32_t rt_hdl)
+				      uint32_t rt_hdl, int hdr_hdl)
 {
 	struct ipa_be_wan_catchall_state *entry;
+	bool installed = false;
 
 	if (ip != IPA_IP_v4 && ip != IPA_IP_v6)
 		return;
@@ -156,12 +159,54 @@ void ipa_be_wan_catchall_install_done(int pdn_iface, enum ipa_ip_type ip,
 	entry = ipa_be_wan_catchall_find(pdn_iface, ip);
 	if (entry) {
 		entry->rt_hdl     = rt_hdl;
+		entry->hdr_hdl    = hdr_hdl;
 		entry->installed  = true;
 		entry->refcount   = 1;
 		entry->installing = false;
+		installed = true;
 	}
 	mutex_unlock(&ipa_be_wan_catchall_lock);
 	wake_up_all(&ipa_be_wan_catchall_wq);
+
+	/* Uplink QoS filters waiting for this backhaul can install now. */
+	if (installed)
+		ipa_be_qos_ul_backhaul_up(pdn_iface, ip);
+}
+
+int ipa_be_wan_catchall_get_active(enum ipa_ip_type ip,
+				   struct ipa_be_wan_bh *out, int max)
+{
+	struct ipa_be_wan_catchall_state *entry;
+	int n = 0;
+
+	mutex_lock(&ipa_be_wan_catchall_lock);
+	list_for_each_entry(entry, &ipa_be_wan_catchall_list, node) {
+		if (n >= max)
+			break;
+		if (entry->ip != ip || !entry->installed || entry->deleting)
+			continue;
+		out[n].pdn_iface = entry->pdn_iface;
+		out[n].hdr_hdl   = entry->hdr_hdl;
+		n++;
+	}
+	mutex_unlock(&ipa_be_wan_catchall_lock);
+	return n;
+}
+
+bool ipa_be_wan_catchall_get_hdr(int pdn_iface, enum ipa_ip_type ip,
+				 int *hdr_hdl)
+{
+	struct ipa_be_wan_catchall_state *entry;
+	bool found = false;
+
+	mutex_lock(&ipa_be_wan_catchall_lock);
+	entry = ipa_be_wan_catchall_find(pdn_iface, ip);
+	if (entry && entry->installed && !entry->deleting) {
+		*hdr_hdl = entry->hdr_hdl;
+		found = true;
+	}
+	mutex_unlock(&ipa_be_wan_catchall_lock);
+	return found;
 }
 
 void ipa_be_wan_catchall_install_failed(int pdn_iface, enum ipa_ip_type ip)
@@ -214,6 +259,9 @@ int ipa_be_wan_catchall_release(int pdn_iface, enum ipa_ip_type ip)
 	mutex_unlock(&ipa_be_wan_catchall_lock);
 
 	if (do_delete) {
+		/* Uplink QoS rules sit on this backhaul's header and table;
+		 * remove them first. */
+		ipa_be_qos_ul_backhaul_down(pdn_iface, ip);
 		/* HW delete is conditional on rt_hdl; state clear and wake are not —
 		 * skipping them would permanently block any waiting acquirer. */
 		if (rt_hdl)
@@ -1735,15 +1783,16 @@ static int ipa_ipv4_header_proc_ctx(
 	{
 		hdr_proc_ctx->generic_params.output_ethhdr_negative_offset = 14;
 	}
-	/*
-	 * input_ethhdr_negative_offset is intentionally left 0 (zero-initialised
-	 * by kzalloc/memset above).  ipa_backend operates in IPAv7 ETH traffic
-	 * mode where the packet pointer already points at the Ethernet header.
-	 * The proc_ctx must overwrite the existing ETH header in-place (offset 0
-	 * from the packet start), not write before it as would be required in IP
-	 * traffic mode (where the ETH header is stripped and a negative offset
-	 * from the IP header start is needed).
-	 */
+	/* input_ethhdr_negative_offset needed only for HW < v7.0 */
+	if (ipa_get_hw_type() < IPA_HW_v7_0) {
+
+		if (client_vlan_id)
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 18;
+		else
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 14;
+
+		hdr_proc_ctx->type = IPA_HDR_PROC_ETHII_TO_ETHII_EX;
+	}
 
 	IPA_BE_DBG("input_ethhdr_negative_offset %d, output_ethhdr_negative_offset %d, type: %d\n",
 	hdr_proc_ctx->generic_params.input_ethhdr_negative_offset,
@@ -1868,15 +1917,14 @@ static int ipa_ipv6_header_proc_ctx(
 	{
 		hdr_proc_ctx->generic_params.output_ethhdr_negative_offset = 14;
 	}
-	/*
-	 * input_ethhdr_negative_offset is intentionally left 0 (zero-initialised
-	 * by kzalloc/memset above).  ipa_backend operates in IPAv7 ETH traffic
-	 * mode where the packet pointer already points at the Ethernet header.
-	 * The proc_ctx must overwrite the existing ETH header in-place (offset 0
-	 * from the packet start), not write before it as would be required in IP
-	 * traffic mode (where the ETH header is stripped and a negative offset
-	 * from the IP header start is needed).
-	 */
+	/* input_ethhdr_negative_offset needed only for HW < v7.0 */
+	if (ipa_get_hw_type() < IPA_HW_v7_0) {
+		if (client_vlan_id)
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 18;
+		else
+			hdr_proc_ctx->generic_params.input_ethhdr_negative_offset = 14;
+		hdr_proc_ctx->type = IPA_HDR_PROC_ETHII_TO_ETHII_EX;
+	}
 
 	IPA_BE_DBG("input_ethhdr_negative_offset %d, output_ethhdr_negative_offset %d, type: %d\n",
 	hdr_proc_ctx->generic_params.input_ethhdr_negative_offset,
@@ -2035,6 +2083,14 @@ static int ipa_eth_header_proc_ctx(
 }
 
 
+/* Client VLAN as shown in debugfs; untagged is 0. */
+static uint32_t ipa_be_client_vlan(const struct ipa_vlan_rule *vlan, bool is_ret)
+{
+	uint32_t tag = ipa_be_lan_vlan_tag(vlan, is_ret);
+
+	return tag == IPA_VLAN_ID_NOT_CONFIGURED ? 0 : tag & 0x0FFF;
+}
+
 /**
  * ipa_be_update_lan_info_from_rule - Updates the LAN information for a given rule
  *
@@ -2115,6 +2171,9 @@ int ipa_be_update_lan_info_from_rule(struct ipa_ipv4_rule_create_msg *rule_msg, 
 #endif
 				mi->iface_num = iface_num;
 			}
+
+			if (hdl)
+				mi->client_vlan = ipa_be_client_vlan(&rule_msg->vlan_primary_rule, is_ret);
 
 			if (lan2lan && hdl)
 			{
@@ -2228,6 +2287,9 @@ int ipa_be_update_lan_v6_info_from_rule(struct ipa_ipv6_rule_create_msg *rule_ms
 #endif
 				mi->iface_num = iface_num;
 			}
+
+			if (hdl)
+				mi->client_vlan = ipa_be_client_vlan(&rule_msg->vlan_primary_rule, is_ret);
 
 			if (lan2lan && hdl)
 			{
@@ -2976,7 +3038,7 @@ int ipa_ipv4_eth_backhaul_add_route_rule(
 
 		if (is_wan_catchall) {
 			/* Table-level catch-all: do NOT pollute per-WAN-IP mapping */
-			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v4, (uint32_t)rt_hdl);
+			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v4, (uint32_t)rt_hdl, hdr_hdl);
 		} else {
 			ipa_be_update_lan_info_from_rule(&v4_msg, rt_hdl, proc_ctx_hdl, lan2lan, hdr_hdl, !is_ret, proc_ctx_name,
 							 temp_intf.name, (uint32_t)intf_num);
@@ -3019,7 +3081,7 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 
 	/*
 	 * For the eth backhaul, the catch-all rule lives once in
-	 * WANRTBLv6 across the lifetime of the backhaul. Take a reference; if
+	 * COMRTBLv6 across the lifetime of the backhaul. Take a reference; if
 	 * one is already installed, just bump the refcount and return.
 	 */
 	if (is_wan_catchall) {
@@ -3119,9 +3181,9 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 		rt_rule_entry->rt_rule_category = IPA_RT_RULE_CAT_LAN2LAN;
 	} else {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-		strscpy(rt_rule->rt_tbl_name, V6_WAN_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
+		strscpy(rt_rule->rt_tbl_name, V6_COMMON_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
 #else
-		strlcpy(rt_rule->rt_tbl_name, V6_WAN_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
+		strlcpy(rt_rule->rt_tbl_name, V6_COMMON_ROUTE_TABLE_NAME, sizeof(rt_rule->rt_tbl_name));
 #endif
 		rt_rule->rt_tbl_name[IPA_RESOURCE_NAME_MAX - 1] = '\0';
 
@@ -3164,7 +3226,7 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 
 		rt_rule_entry->rule.hashable = true;
 		if (is_wan_catchall) {
-			/* Catch-all sits at the bottom of WANRTBLv6 via dedicated category */
+			/* Catch-all sits at the bottom of COMRTBLv6 via dedicated category */
 			rt_rule_entry->rt_rule_category = IPA_RT_RULE_CAT_CATCH_ALL;
 			rt_rule_entry->at_rear = true;
 		} else {
@@ -3186,7 +3248,7 @@ int ipa_ipv6_eth_backhaul_add_route_rule(
 
 		if (is_wan_catchall) {
 			/* Table-level catch-all: do NOT pollute per-WAN-IP mapping */
-			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v6, (uint32_t)rt_hdl);
+			ipa_be_wan_catchall_install_done(intf_num, IPA_IP_v6, (uint32_t)rt_hdl, hdr_hdl);
 		} else {
 			ipa_be_update_lan_v6_info_from_rule(&v6_msg, rt_hdl, proc_ctx_hdl, lan2lan, hdr_hdl, !is_ret, proc_ctx_name,
 							    temp_intf.name, (uint32_t)intf_num);
@@ -3355,7 +3417,7 @@ int ipa_delete_route_rule(bool lan2lan, int rt_rule_hdl, enum ipa_ip_type ip)
 	if (rt_rule == NULL)
 	{
 		IPA_BE_ERR("unable to allocate memory for del route rule\n");
-		return false;
+		return -ENOMEM;
 	}
 
 	memset(rt_rule, 0, len);
@@ -3369,10 +3431,13 @@ int ipa_delete_route_rule(bool lan2lan, int rt_rule_hdl, enum ipa_ip_type ip)
 
 	IPA_BE_DBG("Entry ip type %d\n", rt_rule->ip);
 	if (ipa3_del_rt_rule((struct ipa_ioc_del_rt_rule *)rt_rule)) {
-			retval = -EFAULT;
-		}
+		IPA_BE_ERR("Failed to delete route rule hdl %d\n", rt_rule_hdl);
+		retval = -EFAULT;
+	} else {
+		IPA_BE_DBG("Delete route rule hdl %d successfully\n", rt_rule_hdl);
+	}
 
-	IPA_BE_DBG("Delete route rule hdl %d successfully\n", rt_rule_hdl);
+	kfree(rt_rule);
 	return retval;
 }
 

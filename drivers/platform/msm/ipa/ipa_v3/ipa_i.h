@@ -99,8 +99,10 @@
 #define IPA_SYS_DESC_FIFO_SZ 0x800
 #define IPA_SYS_TX_DATA_DESC_FIFO_SZ 0x1000
 #define IPA_SYS_TX_DATA_DESC_FIFO_SZ_8K 0x2000
+#define IPA_ULSO_LAN_PROD_DESC_FIFO_SZ 0x7ff0
 #define IPA_SYS_TPUT_EP_DESC_FIFO_SZ 0x10
 #define IPA_COMMON_EVENT_RING_SIZE 0x7C00
+#define IPA_ULSO_COMMON_EVENT_RING_SIZE 0x20000
 #define IPA_LAN_RX_HEADER_LENGTH (2)
 #define IPA_QMAP_HEADER_LENGTH (4)
 #define IPA_DL_CHECKSUM_LENGTH (8)
@@ -110,6 +112,24 @@
 #define IPA_GENERIC_RX_PAGE_POOL_SZ_FACTOR 2
 #define IPA_GENERIC_RX_CMN_PAGE_POOL_SZ_FACTOR 5
 #define IPA_GENERIC_RX_CMN_TEMP_POOL_SZ_FACTOR 3
+/*
+ * LAN_COAL page pool sizes, in units of (rx_pool_sz + 1). Set by INI,
+ * else DT, else these defaults.
+ */
+#define IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR 2
+#define IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR 1
+/* Upper bounds accepted from DT/INI. */
+#define IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_MAX 5
+#define IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_MAX 3
+/*
+ * LAN common page pool (LAN_COAL + LAN_CONS) sizes. Set by INI, else DT,
+ * else the same defaults as the WAN common page pool.
+ */
+#define IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR IPA_GENERIC_RX_CMN_PAGE_POOL_SZ_FACTOR
+#define IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR IPA_GENERIC_RX_CMN_TEMP_POOL_SZ_FACTOR
+/* Upper bounds accepted from DT/INI. */
+#define IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_MAX 5
+#define IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_MAX 3
 #define IPA_UC_FINISH_MAX 6
 #define IPA_UC_WAIT_MIN_SLEEP 1000
 #define IPA_UC_WAII_MAX_SLEEP 1200
@@ -1887,8 +1907,6 @@ struct ipa3_stats {
 	u32 ulso_wlan_pm_fail_pkts;
 	u32 ulso_wlan_tx_fail_pkts;
 	u32 ulso_eth_tx_fail_pkts;
-	u32 dma_map_recycle;
-	u32 dma_map_new;
 	u32 rx_page_drop_cnt;
 	u64 lower_order;
 	u32 pipe_setup_fail_cnt;
@@ -2219,11 +2237,6 @@ struct ipa_quota_stats_all {
 	struct ipa_quota_stats client[IPA_MAX_NUM_PIPES];
 };
 
-struct ipa_drop_stats {
-	u32 drop_packet_cnt;
-	u32 drop_byte_cnt;
-};
-
 struct ipa_drop_stats_all {
 	struct ipa_drop_stats client[IPA_CLIENT_MAX];
 };
@@ -2253,6 +2266,7 @@ struct ipa_hw_stats_drop {
 
 struct ipa_hw_stats_nat_ct {
 	struct ipahal_stats_init_nat_ct init;
+	void __iomem *mmio;	/* counters in SRAM, for ipa_read_nat_ct_stats() */
 };
 
 struct ipa_hw_stats {
@@ -2707,13 +2721,65 @@ struct ipa_fatal_err_irq_regs {
 	u32 ipa_snoc_fec_ee;
 };
 
+/**
+ * struct ipa3_qos_hw_rule - one HW route rule installed for a QoS filter
+ * @client_addr: address of the client this rule is scoped to, same layout as
+ *		 ip_addr_t (v4 in [0], v6 across [0..3]). A catch-all filter
+ *		 installs one rule per client, so this identifies which client's
+ *		 rule this is, which is what lets a single client's departure
+ *		 remove only its own rule.
+ * @rule_hdl: HW route rule handle
+ * @proc_ctx_hdl: DSCP-marking proc_ctx handle, 0 if none
+ * @ip_type: enum ipa_ip_type the rule was installed for
+ * @iface: interface the rule's TX pipe belongs to; its BE-pipe HOLB retime
+ *	   count holds one reference for this rule
+ */
+struct ipa3_qos_hw_rule {
+	uint32_t client_addr[4];
+	uint32_t rule_hdl;
+	uint32_t proc_ctx_hdl;
+	uint8_t ip_type;
+	char iface[IPA_RESOURCE_NAME_MAX];
+};
+
 struct ipa3_qos_config_node {
 	struct list_head list;
 	struct ipa_ioc_qos_config config;
 	uint32_t qos_id; /**< Stable unique ID, assigned once at ADD, used for handle-based delete */
 	uint32_t refcount; /**< Number of userspace ADDs against this node; decremented on DELETE.
 			    *  HW rule is removed only when refcount drops to 0. */
+	/* Every HW rule installed for this filter, one per client. config.qos_rule_hdl
+	 * and config.proc_ctx_hdl mirror rules[0] (0 when there are none) because
+	 * qos_rule_hdl != 0 is read as "is this filter installed?" in many places;
+	 * keep the mirror in sync via ipa_be_qos_mirror_primary(). */
+	struct ipa3_qos_hw_rule *rules;
+	uint16_t num_rules;
 };
+
+/* Do two QoS filters have the same spec? Shared by the ADD duplicate check and
+ * every field-based DELETE matcher, so they always agree on which node is meant. */
+static inline bool ipa3_qos_config_spec_equal(const struct ipa_ioc_qos_config *a,
+					      const struct ipa_ioc_qos_config *b)
+{
+	return a->traffic_class  == b->traffic_class &&
+	       a->dir            == b->dir &&
+	       a->flt_cat        == b->flt_cat &&
+	       a->ip_type        == b->ip_type &&
+	       a->src_ip_addr    == b->src_ip_addr &&
+	       a->dst_ip_addr    == b->dst_ip_addr &&
+	       a->src_port_start == b->src_port_start &&
+	       a->src_port_end   == b->src_port_end &&
+	       a->dst_port_start == b->dst_port_start &&
+	       a->dst_port_end   == b->dst_port_end &&
+	       a->protocol       == b->protocol &&
+	       a->dscp           == b->dscp &&
+	       a->dscp_mark_val  == b->dscp_mark_val &&
+	       a->pcp            == b->pcp &&
+	       !memcmp(a->src_v6_ip_addr, b->src_v6_ip_addr, sizeof(a->src_v6_ip_addr)) &&
+	       !memcmp(a->dst_v6_ip_addr, b->dst_v6_ip_addr, sizeof(a->dst_v6_ip_addr)) &&
+	       !memcmp(a->dst_mac_addr, b->dst_mac_addr, sizeof(a->dst_mac_addr)) &&
+	       !memcmp(a->src_mac_addr, b->src_mac_addr, sizeof(a->src_mac_addr));
+}
 
 struct ipa_ep_flt_data {
 	u32 count;
@@ -2857,6 +2923,8 @@ struct ipa_debug_ctx {
  * @pkt_init_imm_opcode: opcode for IP_PACKET_INIT imm cmd
  * @enable_clock_scaling: clock scaling is enabled ?
  * @curr_ipa_clk_rate: IPA current clock rate
+ * @turbo_l3_cgcs_open: Turbo_L3 CGCs may be open and require cleanup when
+ *	CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862 is enabled
  * @wcstats: wlan common buffer stats
  * @uc_ctx: uC interface context
  * @uc_wdi_ctx: WDI specific fields for uC interface
@@ -2886,6 +2954,12 @@ struct ipa_debug_ctx {
  * @app_vote: holds userspace application clock vote count
  * IPA context - holds all relevant info about IPA driver and its state
  * @lan_rx_napi_enable: flag if NAPI is enabled on the LAN dp
+ * @napi_threaded: run IPA NAPI polls in kthreads instead of softirq
+ * @napi_threaded_mode: requested LAN NAPI mode, 0 softirq, 1 threaded
+ * @napi_defer_hard_irqs: LAN NAPI empty polls before re-arming the GSI IRQ
+ * @napi_gro_flush_timeout: LAN NAPI deferred re-poll interval in ns
+ * @lan_napi_ready: LAN NAPIs are enabled, mode changes apply immediately
+ * @napi_mode_lock: serializes LAN NAPI mode changes
  * @generic_ndev: dummy netdev for LAN rx NAPI and tx NAPI
  * @napi_lan_rx: NAPI object for LAN rx
  * @ipa_wan_skb_page - page recycling enabled on wwan data path
@@ -3046,6 +3120,9 @@ struct ipa3_context {
 	u32 standard_output_en;
 	u32 enable_napi_chain;
 	u32 curr_ipa_clk_rate;
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	bool turbo_l3_cgcs_open;
+#endif
 	bool q6_proxy_clk_vote_valid;
 	struct mutex q6_proxy_clk_vote_mutex;
 	u32 q6_proxy_clk_vote_cnt;
@@ -3149,6 +3226,20 @@ struct ipa3_context {
 	bool lan_rx_napi_enable;
 	bool tx_napi_enable;
 	bool tx_poll;
+	bool napi_threaded;
+	/* LAN NAPI settings from the IPA INI file, see ipa3_napi_ctx_init() */
+	int napi_threaded_mode;
+	unsigned int napi_defer_hard_irqs;
+	unsigned long napi_gro_flush_timeout;
+	/*
+	 * Set once the LAN NAPIs are enabled. dev_set_threaded() stops the
+	 * kthread of every NAPI on the netdev and waits for it, which never
+	 * completes for a NAPI that is added but not yet enabled. Until then a
+	 * mode change is only recorded and is applied at NAPI enable.
+	 */
+	bool lan_napi_ready;
+	/* serializes LAN NAPI mode changes */
+	struct mutex napi_mode_lock;
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0))
 	struct net_device generic_ndev;
 #else
@@ -3167,6 +3258,10 @@ struct ipa3_context {
 	u32 tx_wrapper_cache_max_size;
 	u32 ipa_gen_rx_cmn_page_pool_sz_factor;
         u32 ipa_gen_rx_cmn_temp_pool_sz_factor;
+	u32 ipa_lan_coal_page_pool_sz_factor;
+	u32 ipa_lan_coal_temp_pool_sz_factor;
+	u32 ipa_lan_cmn_page_pool_sz_factor;
+	u32 ipa_lan_cmn_temp_pool_sz_factor;
 	struct ipa3_app_clock_vote app_clock_vote;
 	bool clients_registered;
 	bool ipa_gpi_event_rp_ddr;
@@ -3338,6 +3433,13 @@ struct ipa3_plat_drv_res {
 	bool ipa_endp_delay_wa;
 	bool skip_ieob_mask_wa;
 	bool ipa_wan_skb_page;
+	bool lan_common_page_pool;
+	/* DT LAN_COAL page/temp pool size factors, 0 not set */
+	u32 lan_coal_page_pool_sz_factor_dt;
+	u32 lan_coal_temp_pool_sz_factor_dt;
+	/* DT LAN common page/temp pool size factors, 0 not set */
+	u32 lan_cmn_page_pool_sz_factor_dt;
+	u32 lan_cmn_temp_pool_sz_factor_dt;
 	u32 icc_num_cases;
 	u32 icc_num_paths;
 	const char *icc_path_name[IPA_ICC_PATH_MAX];
@@ -3397,6 +3499,19 @@ struct ipa3_plat_drv_res {
 	u32 max_ipv6_stats_accel_conn;
 	bool ipa_disable_per_flow_stats;
 	u64 disable_flow_control_mask;
+	/* INI ipa_napi_threaded: -1 not set, 0 softirq, 1 threaded */
+	int napi_threaded_ini;
+	/* INI ipa_napi_defer_hard_irqs and ipa_napi_gro_flush_timeout (ns),
+	 * -1 not set
+	 */
+	int napi_defer_hard_irqs_ini;
+	long napi_gro_flush_timeout_ini;
+	/* INI LAN_COAL page/temp pool size factors, 0 not set */
+	u32 ipa_lan_coal_page_pool_sz_factor;
+	u32 ipa_lan_coal_temp_pool_sz_factor;
+	/* INI LAN common page/temp pool size factors, 0 not set */
+	u32 ipa_lan_cmn_page_pool_sz_factor;
+	u32 ipa_lan_cmn_temp_pool_sz_factor;
 };
 
 /* Accessor for the driver's parsed ipa3_plat_drv_res (e.g. for debugfs). */
@@ -3755,6 +3870,8 @@ struct ipa_tx_suspend_irq_data {
 
 extern struct ipa3_context *ipa3_ctx;
 extern bool ipa_net_initialized;
+
+void ipa3_napi_pin_lan_tx(struct napi_struct *napi);
 
 static inline u16 ipa3_get_max_flt_rt_rule_cnt_index(void)
 {
@@ -4246,6 +4363,10 @@ int ipa3_wigig_init_sysfs_i(void);
 void ipa3_wigig_fini_sysfs_i(void);
 #endif
 
+/* Shared /sys/kernel/ipa kobject - see ipa.c */
+struct kobject *ipa_get_kobj(void);
+void ipa_put_kobj(void);
+
 void ipa3_dump_buff_internal(void *base, dma_addr_t phy_base, u32 size);
 
 void ipa3_qdss_register(void);
@@ -4516,7 +4637,23 @@ int ipa_reset_all_teth_stats(void);
 
 int ipa_init_nat_ct_stats(void);
 
+/*
+ * ipa_get_nat_ct_stats_range() - Read and clear a contiguous NAT/CT range.
+ * @start_index: First counter index (1-based, inclusive).
+ * @end_index: Last counter index (1-based, inclusive).
+ * @out: Array that receives one parsed statistic per counter.
+ * @out_count: Number of entries allocated in @out.
+ *
+ * out[0] corresponds to @start_index. All counters in the range are cleared
+ * by the hardware after the read.
+ */
+int ipa_get_nat_ct_stats_range(u16 start_index, u16 end_index,
+	struct ipahal_stats_nat_ct *out, u16 out_count);
+
 int ipa_get_nat_ct_stats(u16 counter_index,
+	struct ipahal_stats_nat_ct *out);
+
+int ipa_read_nat_ct_stats(u16 counter_index,
 	struct ipahal_stats_nat_ct *out);
 
 int ipa_be_get_cum_stats(u16 all_pkts_cnt_index,

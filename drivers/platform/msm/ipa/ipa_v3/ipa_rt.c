@@ -1124,6 +1124,22 @@ static u16 rt_eff_cnt_idx(const struct ipa_rt_rule_i *rule)
 	return rule->cnt_idx;
 }
 
+#ifdef CONFIG_IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+static bool __ipa_apply_non_ip_rt_cache_wa(struct ipa_rt_rule_i *rule)
+{
+	if (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0 || !rule->hashable)
+		return false;
+
+	if (rule->rule_type == IPA_FLT_RULE_TYPE_ETH_NON_IP) {
+		/* HW WA for QCTDD12664598: bypass the broken non-IP router cache. */
+		rule->hashable = false;
+		return true;
+	}
+
+	return false;
+}
+#endif
+
 static int __ipa_rt_validate_hndls(const struct ipa_rt_rule_i *rule,
 				struct ipa3_hdr_entry **hdr,
 				struct ipa3_hdr_proc_ctx_entry **proc_ctx)
@@ -1677,6 +1693,11 @@ int ipa3_add_rt_rule_usr_v2(struct ipa_ioc_add_rt_rule_v2 *rules,
 		/* if hashing not supported, all tables are non-hash tables*/
 		if (ipa3_ctx->ipa_fltrt_not_hashable)
 			rule_entry->rule.hashable = false;
+#ifdef CONFIG_IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+		if (__ipa_apply_non_ip_rt_cache_wa(
+			(struct ipa_rt_rule_i *)&rule_entry->rule))
+			IPADBG("HW WA for QCTDD12664598: force non-IP rt rule non-hashable\n");
+#endif
 		if (__ipa_add_rt_rule(rules->ip, rules->rt_tbl_name,
 					(struct ipa_rt_rule_i *)&rule_entry->rule,
 					rule_entry->at_rear,
@@ -1750,6 +1771,11 @@ int ipa3_add_rt_rule_v2_with_id(struct ipa_ioc_add_rt_rule_v2 *rules,
 	rules->rt_tbl_name[IPA_RESOURCE_NAME_MAX - 1] = '\0';
 	if (ipa3_ctx->ipa_fltrt_not_hashable)
 		rule_entry->rule.hashable = false;
+#ifdef CONFIG_IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+	if (__ipa_apply_non_ip_rt_cache_wa(
+		(struct ipa_rt_rule_i *)&rule_entry->rule))
+		IPADBG("HW WA for QCTDD12664598: force non-IP rt rule non-hashable\n");
+#endif
 	if (__ipa_add_rt_rule(rules->ip, rules->rt_tbl_name,
 			      (struct ipa_rt_rule_i *)&rule_entry->rule,
 			      rule_entry->at_rear,
@@ -1858,6 +1884,12 @@ int ipa3_add_rt_rule_ext_v2(struct ipa_ioc_add_rt_rule_ext_v2 *rules,
 		if (ipa3_ctx->ipa_fltrt_not_hashable)
 			((struct ipa_rt_rule_add_ext_i *)
 			rules->rules)[i].rule.hashable = false;
+#ifdef CONFIG_IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+		if (__ipa_apply_non_ip_rt_cache_wa(
+			&((struct ipa_rt_rule_add_ext_i *)
+			rules->rules)[i].rule))
+			IPADBG("HW WA for QCTDD12664598: force non-IP rt rule non-hashable\n");
+#endif
 		if (__ipa_add_rt_rule(rules->ip, rules->rt_tbl_name,
 					&(((struct ipa_rt_rule_add_ext_i *)
 					rules->rules)[i].rule),
@@ -2093,6 +2125,11 @@ int ipa3_add_rt_rule_after_v2(struct ipa_ioc_add_rt_rule_after_v2
 		/* if hashing not supported, all tables are non-hash tables*/
 		if (ipa3_ctx->ipa_fltrt_not_hashable)
 			rule_entry->rule.hashable = false;
+#ifdef CONFIG_IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+		if (__ipa_apply_non_ip_rt_cache_wa(
+			(struct ipa_rt_rule_i *)&rule_entry->rule))
+			IPADBG("HW WA for QCTDD12664598: force non-IP rt rule non-hashable\n");
+#endif
 		if (__ipa_add_rt_rule_after(tbl,
 					(struct ipa_rt_rule_i *)&rule_entry->rule,
 					&rule_entry->rt_rule_hdl,
@@ -2783,6 +2820,12 @@ int ipa3_mdfy_rt_rule_v2(struct ipa_ioc_mdfy_rt_rule_v2 *hdls)
 		if (ipa3_ctx->ipa_fltrt_not_hashable)
 			((struct ipa_rt_rule_mdfy_i *)
 			hdls->rules)[i].rule.hashable = false;
+#ifdef CONFIG_IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+		if (__ipa_apply_non_ip_rt_cache_wa(
+			&((struct ipa_rt_rule_mdfy_i *)
+			hdls->rules)[i].rule))
+			IPADBG("HW WA for QCTDD12664598: force non-IP rt rule non-hashable\n");
+#endif
 		if (__ipa_mdfy_rt_rule(&(((struct ipa_rt_rule_mdfy_i *)
 			hdls->rules)[i]))) {
 			IPAERR_RL("failed to mdfy rt rule %i\n", i);

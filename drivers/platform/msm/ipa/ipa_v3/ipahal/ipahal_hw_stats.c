@@ -555,13 +555,14 @@ static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_tethering_v7_0(
 			u32 pair_bytes = 0;
 			u32 pair_count = 0;
 
-			hdr->dst_mask_31_0 =
-			    (u32)(((u64)in->cons_bitmask[i][0] >> IPAHAL_PRODUCER_PIPE_NUM) |
-			    ((u64)in->cons_bitmask[i][1] <<
-			    (IPAHAL_MAX_PIPES_PER_REG - IPAHAL_PRODUCER_PIPE_NUM)));
-			hdr->dst_mask_63_32 =
-			    (u32)((u64)in->cons_bitmask[i][1] >> IPAHAL_PRODUCER_PIPE_NUM);
-			// TODO: for future when num pipes > 64
+			/*
+			 * IPA 7.0 consumers start at pipe 32, which maps to HW
+			 * destination bit 0. Skip producer word [0] and copy
+			 * words [1]/[2] to destination bits 0-31/32-63.
+			 * Word [2] preserves consumers at pipe 64 and above.
+			 */
+			hdr->dst_mask_31_0 = in->cons_bitmask[i][1];
+			hdr->dst_mask_63_32 = in->cons_bitmask[i][2];
 			hdr->dst_mask_95_64 = 0;
 			hdr->dst_mask_127_96 = 0;
 			/* CFG index range for this consumer starts here */
@@ -1415,6 +1416,79 @@ static int ipahal_parse_stats_drop_v5_0(void *init_params, void *raw_stats,
 	return 0;
 }
 
+static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_drop_v7_0(
+	void *params, bool is_atomic_ctx)
+{
+	struct ipahal_stats_init_pyld *pyld;
+	struct ipahal_stats_init_drop *in =
+		(struct ipahal_stats_init_drop *)params;
+	int entries = 0;
+	int i;
+
+	for (i = 0; i < IPAHAL_PIPE_REG_NUM; i++)
+		entries += _count_ones(in->enabled_bitmask[i]);
+	IPAHAL_DBG_LOW("entries = %d\n", entries);
+	pyld = IPAHAL_MEM_ALLOC(sizeof(*pyld) +
+		entries * sizeof(struct ipahal_stats_drop_hw_v7_0),
+		is_atomic_ctx);
+	if (!pyld)
+		return NULL;
+
+	pyld->len = entries * sizeof(struct ipahal_stats_drop_hw_v7_0);
+
+	return pyld;
+}
+
+static int ipahal_get_offset_drop_v7_0(void *params,
+	struct ipahal_stats_offset *out)
+{
+	struct ipahal_stats_get_offset_drop *in =
+		(struct ipahal_stats_get_offset_drop *)params;
+	int entries = 0;
+	int i;
+
+	for (i = 0; i < IPAHAL_PIPE_REG_NUM; i++)
+		entries += _count_ones(in->init.enabled_bitmask[i]);
+	IPAHAL_DBG_LOW("entries %d\n", entries);
+
+	out->offset = 0;
+	out->size = entries * sizeof(struct ipahal_stats_drop_hw_v7_0);
+
+	return 0;
+}
+
+static int ipahal_parse_stats_drop_v7_0(void *init_params, void *raw_stats,
+	void *parsed_stats)
+{
+	struct ipahal_stats_init_drop *init =
+		(struct ipahal_stats_init_drop *)init_params;
+	struct ipahal_stats_drop_hw_v7_0 *raw_hw =
+		(struct ipahal_stats_drop_hw_v7_0 *)raw_stats;
+	struct ipahal_stats_drop_all *out =
+		(struct ipahal_stats_drop_all *)parsed_stats;
+	int stat_idx = 0;
+	int i, reg_idx;
+
+	memset(out, 0, sizeof(*out));
+	IPAHAL_DBG_LOW("\n");
+	for (i = 0; i < IPAHAL_PIPES_NUM; i++) {
+		reg_idx = ipahal_get_ep_reg_idx(i);
+		if (init->enabled_bitmask[reg_idx] & ipahal_get_ep_bit(i)) {
+			out->stats[i].drop_byte_cnt =
+				raw_hw[stat_idx].legacy.drop_byte_cnt;
+			out->stats[i].drop_packet_cnt =
+				raw_hw[stat_idx].legacy.drop_packet_cnt;
+			out->stats[i].accumulated_holb_time =
+				raw_hw[stat_idx].accumulated_holb_time;
+			out->stats[i].holb_timer_count =
+				raw_hw[stat_idx].holb_timer_count;
+			stat_idx++;
+		}
+	}
+
+	return 0;
+}
+
 static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_nat_ct(
 	void *params, bool is_atomic_ctx)
 {
@@ -1429,19 +1503,60 @@ static struct ipahal_stats_init_pyld *ipahal_generate_init_pyld_nat_ct(
 	}
 	num_counters = init->max_counters;
 
-	if (num_counters > IPAHAL_NAT_CT_MAX_COUNTERS) {
-		IPAHAL_ERR("num_counters %d > %d\n", num_counters, IPAHAL_NAT_CT_MAX_COUNTERS);
+	if (!num_counters || num_counters > IPAHAL_NAT_CT_MAX_COUNTERS) {
+		IPAHAL_ERR("invalid num_counters %d (maximum %d)\n",
+			num_counters, IPAHAL_NAT_CT_MAX_COUNTERS);
 		return NULL;
 	}
 
 	pyld = IPAHAL_MEM_ALLOC(sizeof(*pyld) +
-		num_counters * sizeof(struct ipahal_stats_nat_ct_hw) +
-		num_counters,
+		num_counters * sizeof(struct ipahal_stats_nat_ct_hw),
 		is_atomic_ctx);
 	if (!pyld)
 		return NULL;
 
-	pyld->len = num_counters * sizeof(struct ipahal_stats_nat_ct_hw) + num_counters;
+	pyld->len = num_counters * sizeof(struct ipahal_stats_nat_ct_hw);
+	return pyld;
+}
+
+int ipahal_stats_nat_ct_cfg_set(struct ipahal_stats_nat_ct_cfg *cfg,
+	u16 counter_index, bool count_eth_header)
+{
+	u16 index;
+	u8 mask;
+
+	if (!cfg || !counter_index ||
+	    counter_index > IPAHAL_NAT_CT_MAX_COUNTERS)
+		return -EINVAL;
+
+	index = counter_index - 1;
+	mask = BIT(index % 8);
+	if (count_eth_header)
+		cfg->eth_header_bitmap[index / 8] |= mask;
+	else
+		cfg->eth_header_bitmap[index / 8] &= ~mask;
+	return 0;
+}
+
+struct ipahal_stats_init_pyld *ipahal_stats_generate_nat_ct_cfg_pyld(
+	const struct ipahal_stats_nat_ct_cfg *cfg, u16 max_counters,
+	bool is_atomic_ctx)
+{
+	struct ipahal_stats_init_pyld *pyld;
+	u16 len;
+
+	if (!cfg || !max_counters || max_counters > IPAHAL_NAT_CT_MAX_COUNTERS)
+		return NULL;
+
+	len = DIV_ROUND_UP(max_counters, 8);
+	pyld = IPAHAL_MEM_ALLOC(sizeof(*pyld) + len, is_atomic_ctx);
+	if (!pyld)
+		return NULL;
+	pyld->len = len;
+	memcpy(pyld->data, cfg->eth_header_bitmap, len);
+	/* Bits outside the supplied counter namespace are never enabled. */
+	if (max_counters % 8)
+		pyld->data[len - 1] &= BIT(max_counters % 8) - 1;
 	return pyld;
 }
 
@@ -1561,6 +1676,11 @@ static struct ipahal_hw_stats_obj
 		ipahal_generate_init_pyld_nat_ct,
 		ipahal_get_offset_nat_ct,
 		ipahal_parse_stats_nat_ct
+	},
+	[IPA_HW_v7_0][IPAHAL_HW_STATS_DROP] = {
+		ipahal_generate_init_pyld_drop_v7_0,
+		ipahal_get_offset_drop_v7_0,
+		ipahal_parse_stats_drop_v7_0
 	},
 };
 

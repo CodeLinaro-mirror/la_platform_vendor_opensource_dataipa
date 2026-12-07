@@ -9,6 +9,8 @@
 #include <linux/delay.h>
 #include <linux/mm.h>
 #include <linux/seq_file.h>
+#include <linux/workqueue.h>
+#include <linux/rcupdate.h>
 #include "ipa_i.h"
 #include "ipahal.h"
 #include "ipahal_hw_stats.h"
@@ -16,7 +18,12 @@
 #define IPA_INIT_DROP_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 3)
 #define IPA_INIT_TETH_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 5)
 #define IPA_INIT_QUOTA_STATS_MAX_CMD_NUM (IPA_EP_ARR_SIZE + 3)
-#define IPA_INIT_NAT_CT_STATS_MAX_CMD_NUM 12
+#define IPA_INIT_NAT_CT_STATS_MAX_CMD_NUM 15
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+#define IPA_TETH_STATS_WA_REG_IDX 2
+#define IPA_TETH_STATS_WA_DUMMY_SRC_MASK 0xFFFFFFFF
+#define IPA_TETH_STATS_WA_MAX_DST_PAIRS 33
+#endif
 #define IPV6_MAX_COUNTERS_BMSK (0xffff0000)
 #define IPV6_MAX_COUNTERS_SHFT (0x10)
 #define IPV4_MAX_COUNTERS_BMSK (0xffff)
@@ -24,6 +31,7 @@
 
 static char dbg_buff[IPA_MAX_MSG_LEN];
 
+extern struct work_struct update_drop_stats_work;
 static inline u32 ipa_hw_stats_get_ep_bit_n_idx(enum ipa_client_type client,
 	u32 *reg_idx)
 {
@@ -76,6 +84,40 @@ static void ipa_hw_stats_add_wlan_cons(
 		mask = ipa_hw_stats_get_ep_bit_n_idx(wlan_cons[i], &reg_idx);
 		if (mask)
 			teth_stats_init->dst_ep_mask[ep_index][reg_idx] |= mask;
+	}
+}
+
+/* Register the other EMACs' CONS pipes (BE + QoS DL) as destinations for
+ * ETH -> ETH (ETH WAN) tethering stats. @inst is the producer's EMAC.
+ * v7.0+ only: older targets have one EMAC and a much smaller SRAM partition.
+ */
+static void ipa_hw_stats_add_eth_peer_cons(
+	struct ipa_teth_stats_endpoints *teth_stats_init, int ep_index, int inst)
+{
+	static const enum ipa_client_type eth_cons[][3] = {
+		{ IPA_CLIENT_ETHERNET_CONS, IPA_CLIENT_ETHERNET_QOS_CONS,
+		  IPA_CLIENT_ETHERNET_QOS2_CONS },
+		{ IPA_CLIENT_ETHERNET2_CONS, IPA_CLIENT_ETHERNET2_QOS_CONS,
+		  IPA_CLIENT_ETHERNET2_QOS2_CONS },
+		{ IPA_CLIENT_ETHERNET3_CONS, IPA_CLIENT_ETHERNET3_QOS_CONS,
+		  IPA_CLIENT_ETHERNET3_QOS2_CONS },
+	};
+	u32 reg_idx, mask;
+	int i, j;
+
+	if (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(eth_cons); i++) {
+		if (i == inst)
+			continue;
+		for (j = 0; j < ARRAY_SIZE(eth_cons[i]); j++) {
+			mask = ipa_hw_stats_get_ep_bit_n_idx(eth_cons[i][j],
+				&reg_idx);
+			if (mask)
+				teth_stats_init->dst_ep_mask[ep_index][reg_idx]
+					|= mask;
+		}
 	}
 }
 
@@ -911,6 +953,9 @@ int ipa_hw_stats_init(void)
 
 		/* enable ETH -> WLAN (LAN2LAN) tethering stats */
 		ipa_hw_stats_add_wlan_cons(teth_stats_init, ep_index);
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 0);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -937,6 +982,9 @@ int ipa_hw_stats_init(void)
 
 		/* enable ETH -> WLAN (LAN2LAN) tethering stats */
 		ipa_hw_stats_add_wlan_cons(teth_stats_init, ep_index);
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 1);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -960,6 +1008,9 @@ int ipa_hw_stats_init(void)
 				&reg_idx);
 			teth_stats_init->dst_ep_mask[ep_index][reg_idx] |= mask;
 		}
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 0);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -983,6 +1034,9 @@ int ipa_hw_stats_init(void)
 				&reg_idx);
 			teth_stats_init->dst_ep_mask[ep_index][reg_idx] |= mask;
 		}
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 1);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -1006,6 +1060,9 @@ int ipa_hw_stats_init(void)
 				&reg_idx);
 			teth_stats_init->dst_ep_mask[ep_index][reg_idx] |= mask;
 		}
+
+		/* ETH -> ETH (ETH WAN) tethering stats */
+		ipa_hw_stats_add_eth_peer_cons(teth_stats_init, ep_index, 2);
 	}
 
 	if (ipa_hw_stats_get_ep_bit_n_idx(
@@ -1539,6 +1596,9 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 	int i, j;
 	int reg_idx;
 	int num_cmd = 0;
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+	bool teth_stats_wa = ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0;
+#endif
 
 	if (!(ipa3_ctx->hw_stats && ipa3_ctx->hw_stats->enabled))
 		return 0;
@@ -1554,6 +1614,15 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+	if (teth_stats_wa &&
+		(!in->prod_mask[0] || in->prod_mask[1] || in->prod_mask[2])) {
+		IPAERR("invalid producer masks for QCTDD12730570 WA\n");
+		kfree(desc);
+		return -EINVAL;
+	}
+#endif
+
 	reg_idx = 0;
 	for (i = 0; i < IPA7_PIPES_NUM; i++) {
 		if (i > 0 && !(i % IPA_STATS_MAX_PIPE_BIT)) {
@@ -1561,21 +1630,55 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 		}
 		if (in->prod_mask[reg_idx] & ipahal_get_ep_bit(i)) {
 			bool has_cons = false;
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+			u32 destination_count = 0;
+
+			if (teth_stats_wa && (in->dst_ep_mask[i][0] ||
+				(in->dst_ep_mask[i][IPA_TETH_STATS_WA_REG_IDX] &
+				 GENMASK(31, IPA7_PIPES_NUM %
+					 IPA_STATS_MAX_PIPE_BIT)))) {
+				IPAERR("prod %d has invalid cons range for QCTDD12730570 WA\n",
+					i);
+				kfree(desc);
+				return -EINVAL;
+			}
+#endif
 
 			for (j = 0; j < IPA_EP_ARR_SIZE; j++) {
-				if (in->dst_ep_mask[i][j])
+				if (in->dst_ep_mask[i][j]) {
 					has_cons = true;
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+					if (teth_stats_wa)
+						destination_count +=
+							hweight32(in->dst_ep_mask[i][j]);
+#endif
+				}
 			}
 			if (!has_cons) {
 				IPAERR("prod %d doesn't have cons\n", i);
 				kfree(desc);
 				return -EINVAL;
 			}
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+			/*
+			 * The HW WA for QCTDD12730570 guarantees the validated CFG
+			 * read depth for up to 33 destination pairs. Reject larger
+			 * topologies to avoid incorrect counter addressing.
+			 */
+			if (teth_stats_wa &&
+				destination_count > IPA_TETH_STATS_WA_MAX_DST_PAIRS) {
+				IPAERR("prod %d has %u cons, max is %u\n", i,
+					destination_count,
+					IPA_TETH_STATS_WA_MAX_DST_PAIRS);
+				kfree(desc);
+				return -EINVAL;
+			}
+#endif
 		}
 	}
 
-	IPADBG("prod_mask=[0x%x][0x%x]\n",
-		in->prod_mask[0], in->prod_mask[1]);
+	IPADBG("logical producer masks: [0x%x][0x%x][0x%x]\n",
+		in->prod_mask[0], in->prod_mask[1], in->prod_mask[2]);
 
 	/* reset driver's cache */
 	memset(&ipa3_ctx->hw_stats->teth.init, 0,
@@ -1703,6 +1806,19 @@ int ipa_init_teth_stats(struct ipa_teth_stats_endpoints *in)
 				IPA_STAT_TETHERING_MASK_EE_n_REG_k,
 				ipa3_ctx->ee, i);
 			teth_mask.value = in->prod_mask[i];
+#ifdef CONFIG_IPA_TETH_STATS_WA_QCTDD12730570
+			/*
+			 * HW WA for QCTDD12730570: program dummy sources in the
+			 * hardware register only. Keep them out of the logical masks
+			 * and SRAM payload used for query and reset processing.
+			 */
+			if (teth_stats_wa && i == IPA_TETH_STATS_WA_REG_IDX) {
+				teth_mask.value = IPA_TETH_STATS_WA_DUMMY_SRC_MASK;
+				IPADBG("programmed mask[%d]: 0x%x (HW WA for QCTDD12730570)\n",
+					i,
+					teth_mask.value);
+			}
+#endif
 			teth_mask_pyld[i] = ipahal_construct_imm_cmd(
 				IPA_IMM_CMD_REGISTER_WRITE,
 				&teth_mask, false);
@@ -3187,6 +3303,13 @@ int ipa_set_flt_rt_stats(int index, struct ipa_flt_rt_stats stats)
 	return __ipa_set_flt_rt_stats(index, stats);
 }
 
+static void update_drop_stats_worker(struct work_struct *work){
+	int ret = ipa_get_drop_stats(NULL);
+	if (ret) {
+		IPAERR("ipa_get_drop_stats failed %d\n", ret);
+	}
+}
+
 int ipa_drop_stats_init(void)
 {
 	u32 reg_idx;
@@ -3308,6 +3431,9 @@ int ipa_drop_stats_init(void)
 		}
 	}
 
+	INIT_WORK(&update_drop_stats_work,
+			update_drop_stats_worker);
+
 	/* Currently we have option to enable drop stats using debugfs.
 	 * To enable drop stats for a different pipe, first user needs
 	 * to query drop stats to get the current stats and enable.
@@ -3316,6 +3442,7 @@ int ipa_drop_stats_init(void)
 
 	return ipa_init_drop_stats(pipe_bitmask);
 }
+
 
 int ipa_init_drop_stats(u32 *pipe_bitmask)
 {
@@ -3329,7 +3456,7 @@ int ipa_init_drop_stats(u32 *pipe_bitmask)
 		{0};
 	struct ipahal_imm_cmd_pyld *coal_cmd_pyld = NULL;
 	struct ipa3_desc *desc = NULL;
-	struct ipa_hw_stats_drop tmp_drop;
+	struct ipa_hw_stats_drop *tmp_drop = NULL;
 	dma_addr_t dma_address;
 	int ret, i;
 	int num_cmd = 0;
@@ -3348,19 +3475,26 @@ int ipa_init_drop_stats(u32 *pipe_bitmask)
 		return -ENOMEM;
 	}
 
+	tmp_drop = kzalloc(sizeof(*tmp_drop), GFP_KERNEL);
+	if (!tmp_drop) {
+		IPAERR("failed to allocate memory\n");
+		ret = -ENOMEM;
+		goto fail_free_desc;
+	}
+
 	/* check if IPA has enough space for # of pipes drop stats enabled*/
-	memset(&tmp_drop, 0, sizeof(tmp_drop));
+	memset(tmp_drop, 0, sizeof(*tmp_drop));
 	for (i = 0; i < IPA_EP_ARR_SIZE; i++) {
-		tmp_drop.init.enabled_bitmask[i] = pipe_bitmask[i];
+		tmp_drop->init.enabled_bitmask[i] = pipe_bitmask[i];
 		IPADBG_LOW("pipe_bitmask[%d]=0x%x\n", i, pipe_bitmask[i]);
 	}
 
 	pyld = ipahal_stats_generate_init_pyld(IPAHAL_HW_STATS_DROP,
-		&tmp_drop.init, false);
+		&tmp_drop->init, false);
 	if (!pyld) {
 		IPAERR("failed to generate pyld\n");
 		ret = -EPERM;
-		goto fail_free_desc;
+		goto fail_free_tmp_drop;
 	}
 
 	drop_size = IPA_MEM_PART(ap_stats_drop_size);
@@ -3377,7 +3511,7 @@ int ipa_init_drop_stats(u32 *pipe_bitmask)
 
 	/* reset driver's cache and copy the bitmask of new drop enabled pipes */
 	memset(&ipa3_ctx->hw_stats->drop, 0, sizeof(ipa3_ctx->hw_stats->drop));
-	ipa3_ctx->hw_stats->drop = tmp_drop;
+	ipa3_ctx->hw_stats->drop = *tmp_drop;
 
 	dma_address = dma_map_single(ipa3_ctx->pdev,
 		pyld->data,
@@ -3516,11 +3650,71 @@ unmap:
 	dma_unmap_single(ipa3_ctx->pdev, dma_address, pyld->len, DMA_TO_DEVICE);
 destroy_init_pyld:
 	ipahal_destroy_stats_init_pyld(pyld);
+fail_free_tmp_drop:
+		kfree(tmp_drop);
 fail_free_desc:
 		kfree(desc);
 	return ret;
 }
 
+int ipa_client_get_stats(enum ipa_client_type client, u32 inst_id, struct ipa_drop_stats *out){
+	int ret = 0;
+	struct ipa_drop_stats *client_stat;
+	int ep_idx, reg_idx;
+
+	if (!out)
+		return -EINVAL;
+
+	if(client == -1){
+		if (inst_id == 0) {
+			client = IPA_CLIENT_ETHERNET_CONS;
+		} else if (inst_id == 1) {
+			client = IPA_CLIENT_ETHERNET2_CONS;
+		} else {
+			IPAERR("invalid inst_id %u\n", inst_id);
+			return -EINVAL;
+		}
+	}
+
+	if (client >= IPA_CLIENT_MAX ||
+		!IPA_CLIENT_IS_CONS(client) ||
+		IPA_CLIENT_IS_TEST(client)) {
+		IPAERR("invalid client %d\n", client);
+		return -EINVAL;
+	}
+	if (!(ipa3_ctx->hw_stats && ipa3_ctx->hw_stats->enabled))
+		return -EOPNOTSUPP;  /* Feature not enabled */
+
+	ep_idx = ipa_get_ep_mapping(client);
+	if (ep_idx == IPA_EP_NOT_ALLOCATED)
+			return -ENODEV;  /* Endpoint not configured */
+
+	reg_idx = ipahal_get_ep_reg_idx(ep_idx);
+	if (!(ipa3_ctx->hw_stats->drop.init.enabled_bitmask[reg_idx] &
+	      ipahal_get_ep_bit(ep_idx)))
+			return -ENOENT;  /* Stats not enabled for this pipe */
+
+	if (unlikely(in_interrupt() || in_atomic() || rcu_preempt_depth() > 0)) {
+		IPADBG("In atomic/interrupt context. scheduling the work to query the stats.\n");
+		schedule_work(&update_drop_stats_work);
+		ret = 0;
+	} else {
+		/* reading stats will reset them in hardware */
+		ret = ipa_get_drop_stats(NULL);
+		if (ret) {
+			IPAERR("ipa_get_drop_stats failed %d\n", ret);
+			goto bail;
+		}
+	}
+
+	client_stat = &ipa3_ctx->hw_stats->drop.stats.client[client];
+
+	*out = *client_stat;
+
+bail:
+	return ret;
+}
+EXPORT_SYMBOL(ipa_client_get_stats);
 int ipa_get_drop_stats(struct ipa_drop_stats_all *out)
 {
 	int i;
@@ -3631,6 +3825,12 @@ int ipa_get_drop_stats(struct ipa_drop_stats_all *out)
 			stats->stats[ep_idx].drop_byte_cnt;
 		ipa3_ctx->hw_stats->drop.stats.client[i].drop_packet_cnt +=
 			stats->stats[ep_idx].drop_packet_cnt;
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+			ipa3_ctx->hw_stats->drop.stats.client[i].accumulated_holb_time +=
+				stats->stats[ep_idx].accumulated_holb_time;
+			ipa3_ctx->hw_stats->drop.stats.client[i].holb_timer_count +=
+				stats->stats[ep_idx].holb_timer_count;
+		}
 	}
 
 
@@ -3701,16 +3901,59 @@ int ipa_reset_all_drop_stats(void)
 	return 0;
 }
 
+/*
+ * Map the NAT and CT stats counters through the SRAM direct access window, so
+ * ipa_read_nat_ct_stats() can read them without an immediate command. The
+ * mapping is kept for the lifetime of the driver. Failing to map is not fatal:
+ * ipa_get_nat_ct_stats() does not need it, and ipa_read_nat_ct_stats() then
+ * returns -ENODEV.
+ */
+static void ipa_map_nat_ct_stats(void)
+{
+	phys_addr_t phys;
+
+	if (ipa3_ctx->hw_stats->nat_ct.mmio)
+		return;
+
+	phys = ipa3_ctx->ipa_wrapper_base +
+		ipa3_ctx->ctrl->ipa_reg_base_ofst +
+		ipahal_get_reg_n_ofst(IPA_SW_AREA_RAM_DIRECT_ACCESS_n,
+			ipa3_ctx->smem_restricted_bytes / 4) +
+		IPA_MEM_PART(nat_ct_stats_counters_ofst);
+
+	/* The counters are read one 64-bit word at a time */
+	if (!IS_ALIGNED(phys, sizeof(u64))) {
+		IPAERR("NAT and CT stats at %pa are not 64-bit aligned\n", &phys);
+		return;
+	}
+
+	ipa3_ctx->hw_stats->nat_ct.mmio = ioremap(phys,
+		IPA_MEM_PART(nat_ct_stats_counters_size));
+	if (!ipa3_ctx->hw_stats->nat_ct.mmio)
+		IPAERR("fail to ioremap NAT and CT stats\n");
+}
+
 int ipa_init_nat_ct_stats(void)
 {
 	struct ipahal_stats_init_pyld *pyld;
+	struct ipahal_stats_init_pyld *cfg_pyld = NULL;
+	struct ipahal_stats_nat_ct_cfg cfg = { { 0 } };
+	struct {
+		u32 size;
+		dma_addr_t system_addr;
+		u32 local_addr;
+	} cfg_dma_cmds[3];
+	struct ipahal_imm_cmd_pyld *cfg_cmd_pyld[ARRAY_SIZE(cfg_dma_cmds)] =
+		{ NULL };
+	struct ipa_hw_stats_nat_ct *nat_ct;
 	struct ipahal_imm_cmd_dma_shared_mem cmd = { 0 };
 	struct ipahal_imm_cmd_pyld *cmd_pyld = NULL;
 	struct ipahal_imm_cmd_register_write reg_write = {0};
 	struct ipahal_imm_cmd_pyld *reg_write_pyld[10] = {0};
 	struct ipahal_imm_cmd_pyld *coal_cmd_pyld = NULL;
 	struct ipa3_desc desc[IPA_INIT_NAT_CT_STATS_MAX_CMD_NUM] = { {0} };
-	dma_addr_t dma_address;
+	dma_addr_t dma_address, cfg_dma_address;
+	u32 entry_size;
 	int ret;
 	int num_cmd = 0;
 	int i;
@@ -3721,8 +3964,30 @@ int ipa_init_nat_ct_stats(void)
 	if (!(ipa3_ctx->hw_stats && ipa3_ctx->hw_stats->enabled))
 		return 0;
 
-	ipa3_ctx->hw_stats->nat_ct.init.max_counters =
-		IPA_MEM_PART(nat_ct_stats_counters_size) / 32;
+	nat_ct = &ipa3_ctx->hw_stats->nat_ct;
+	entry_size = ipahal_stats_get_hw_entry_size(IPAHAL_HW_STATS_NAT_CT);
+	if (IPA_MEM_PART(nat_ct_stats_counters_size) % entry_size) {
+		IPAERR("NAT/CT SRAM partition size %u not a multiple of %u\n",
+			IPA_MEM_PART(nat_ct_stats_counters_size), entry_size);
+		ret = -EINVAL;
+		goto clear_capacity;
+	}
+	/*
+	 * Both CFG partitions must be exactly one bitmap so the boot-time CFG
+	 * DMA fully initializes each partition.
+	 */
+	if (IPA_MEM_PART(nat_ct_stats_cfg_size) != IPAHAL_NAT_CT_CFG_BYTES ||
+	    IPA_MEM_PART(nat_ct_drop_stats_cfg_size) !=
+		    IPAHAL_NAT_CT_CFG_BYTES) {
+		IPAERR("invalid NAT/CT CFG partition sizes %u/%u (expected %u)\n",
+			IPA_MEM_PART(nat_ct_stats_cfg_size),
+			IPA_MEM_PART(nat_ct_drop_stats_cfg_size),
+			IPAHAL_NAT_CT_CFG_BYTES);
+		ret = -EINVAL;
+		goto clear_capacity;
+	}
+	nat_ct->init.max_counters =
+		IPA_MEM_PART(nat_ct_stats_counters_size) / entry_size;
 
 	IPADBG("max_counters = %d\n",
 		ipa3_ctx->hw_stats->nat_ct.init.max_counters);
@@ -3731,7 +3996,20 @@ int ipa_init_nat_ct_stats(void)
 		&ipa3_ctx->hw_stats->nat_ct.init, false);
 	if (!pyld) {
 		IPAERR("failed to generate pyld\n");
-		return -EPERM;
+		ret = -ENOMEM;
+		goto clear_capacity;
+	}
+
+	/*
+	 * Drop counters use the same entry format and max_counters as the
+	 * normal counters, so the same zeroed init payload initializes both.
+	 */
+	if (pyld->len > IPA_MEM_PART(nat_ct_drop_stats_counters_size)) {
+		IPAERR("NAT/CT drop SRAM partition too small %u < %u\n",
+			IPA_MEM_PART(nat_ct_drop_stats_counters_size),
+			pyld->len);
+		ret = -EINVAL;
+		goto destroy_init_pyld;
 	}
 
 	dma_address = dma_map_single(ipa3_ctx->pdev,
@@ -3744,6 +4022,21 @@ int ipa_init_nat_ct_stats(void)
 		goto destroy_init_pyld;
 	}
 
+	cfg_pyld = ipahal_stats_generate_nat_ct_cfg_pyld(&cfg,
+		IPAHAL_NAT_CT_MAX_COUNTERS, false);
+	if (!cfg_pyld) {
+		IPAERR("failed to generate NAT/CT cfg pyld\n");
+		ret = -ENOMEM;
+		goto unmap;
+	}
+	cfg_dma_address = dma_map_single(ipa3_ctx->pdev, cfg_pyld->data,
+		cfg_pyld->len, DMA_TO_DEVICE);
+	if (dma_mapping_error(ipa3_ctx->pdev, cfg_dma_address)) {
+		IPAERR("failed to DMA map NAT/CT cfg pyld\n");
+		ret = -EPERM;
+		goto destroy_cfg_pyld;
+	}
+
 	/* IC to close the coal frame before HPS Clear if coal is enabled */
 	if (ipa_get_ep_mapping(IPA_CLIENT_APPS_WAN_COAL_CONS) !=
 		IPA_EP_NOT_ALLOCATED && !ipa3_ctx->ulso_wa) {
@@ -3751,7 +4044,7 @@ int ipa_init_nat_ct_stats(void)
 		if (!coal_cmd_pyld) {
 			IPAERR("failed to construct coal close IC\n");
 			ret = -ENOMEM;
-			goto unmap;
+			goto unmap_cfg;
 		}
 		ipa3_init_imm_cmd_desc(&desc[num_cmd], coal_cmd_pyld);
 		num_cmd++;
@@ -3958,15 +4251,46 @@ int ipa_init_nat_ct_stats(void)
 	desc[num_cmd].type = IPA_IMM_CMD_DESC;
 	num_cmd++;
 
+	/* 12. Normal CFG; 13. drop counters; 14. drop CFG payloads */
+	cfg_dma_cmds[0].size = cfg_pyld->len;
+	cfg_dma_cmds[0].system_addr = cfg_dma_address;
+	cfg_dma_cmds[0].local_addr = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_stats_cfg_ofst);
+	cfg_dma_cmds[1].size = pyld->len;
+	cfg_dma_cmds[1].system_addr = dma_address;
+	cfg_dma_cmds[1].local_addr = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_drop_stats_counters_ofst);
+	cfg_dma_cmds[2].size = cfg_pyld->len;
+	cfg_dma_cmds[2].system_addr = cfg_dma_address;
+	cfg_dma_cmds[2].local_addr = ipa3_ctx->smem_restricted_bytes +
+		IPA_MEM_PART(nat_ct_drop_stats_cfg_ofst);
+	for (i = 0; i < ARRAY_SIZE(cfg_cmd_pyld); i++) {
+		cmd.size = cfg_dma_cmds[i].size;
+		cmd.system_addr = cfg_dma_cmds[i].system_addr;
+		cmd.local_addr = cfg_dma_cmds[i].local_addr;
+		cfg_cmd_pyld[i] = ipahal_construct_imm_cmd(
+			IPA_IMM_CMD_DMA_SHARED_MEM, &cmd, false);
+		if (!cfg_cmd_pyld[i]) {
+			IPAERR("failed to construct dma_shared_mem imm cmd\n");
+			ret = -ENOMEM;
+			goto destroy_imm;
+		}
+		ipa3_init_imm_cmd_desc(&desc[num_cmd++], cfg_cmd_pyld[i]);
+	}
+
 	ret = ipa3_send_cmd(num_cmd, desc);
 	if (ret) {
 		IPAERR("failed to send immediate command (error %d)\n", ret);
 		goto destroy_imm;
 	}
 
+	ipa_map_nat_ct_stats();
 	ret = 0;
 
 destroy_imm:
+	for (i = 0; i < ARRAY_SIZE(cfg_cmd_pyld); i++)
+		if (cfg_cmd_pyld[i])
+			ipahal_destroy_imm_cmd(cfg_cmd_pyld[i]);
 	if (cmd_pyld)
 		ipahal_destroy_imm_cmd(cmd_pyld);
 	for (i = 0; i < ARRAY_SIZE(reg_write_pyld); i++)
@@ -3974,22 +4298,34 @@ destroy_imm:
 			ipahal_destroy_imm_cmd(reg_write_pyld[i]);
 	if (coal_cmd_pyld)
 		ipahal_destroy_imm_cmd(coal_cmd_pyld);
+unmap_cfg:
+	dma_unmap_single(ipa3_ctx->pdev, cfg_dma_address, cfg_pyld->len,
+		DMA_TO_DEVICE);
+destroy_cfg_pyld:
+	ipahal_destroy_stats_init_pyld(cfg_pyld);
 unmap:
 	dma_unmap_single(ipa3_ctx->pdev, dma_address, pyld->len, DMA_TO_DEVICE);
 destroy_init_pyld:
 	ipahal_destroy_stats_init_pyld(pyld);
+clear_capacity:
+	/* Capacity stays published only if counters and CFG were initialized. */
+	if (ret)
+		nat_ct->init.max_counters = 0;
 	return ret;
 }
 
-int ipa_get_nat_ct_stats(u16 counter_index,
-	struct ipahal_stats_nat_ct *out)
+int ipa_get_nat_ct_stats_range(u16 start_index, u16 end_index,
+	struct ipahal_stats_nat_ct *out, u16 out_count)
 {
 	struct ipahal_stats_get_offset_nat_ct get_offset = { 0 };
 	struct ipahal_stats_offset offset = { 0 };
+	struct ipahal_stats_offset end_offset = { 0 };
 	struct ipahal_imm_cmd_dma_shared_mem cmd = { 0 };
 	struct ipahal_imm_cmd_pyld *cmd_pyld[2] = {0};
 	struct ipa_mem_buffer mem;
 	struct ipa3_desc desc[2] = { {0} };
+	u32 stats_count;
+	u32 stats_idx;
 	int ret;
 	int num_cmd = 0;
 	int i;
@@ -4005,8 +4341,16 @@ int ipa_get_nat_ct_stats(u16 counter_index,
 		return -EPERM;
 	}
 
-	get_offset.counter_index = counter_index;
 	get_offset.max_counters = ipa3_ctx->hw_stats->nat_ct.init.max_counters;
+	if (start_index < 1 || start_index > end_index ||
+		end_index > get_offset.max_counters)
+		return -EINVAL;
+
+	stats_count = end_index - start_index + 1;
+	if (out_count < stats_count)
+		return -ENOSPC;
+
+	get_offset.counter_index = start_index;
 
 	ret = ipahal_stats_get_offset(IPAHAL_HW_STATS_NAT_CT, &get_offset, &offset);
 	if (ret) {
@@ -4014,7 +4358,15 @@ int ipa_get_nat_ct_stats(u16 counter_index,
 		return ret;
 	}
 
-	mem.size = offset.size;
+	get_offset.counter_index = end_index;
+	ret = ipahal_stats_get_offset(IPAHAL_HW_STATS_NAT_CT, &get_offset,
+		&end_offset);
+	if (ret) {
+		IPAERR("failed to get end offset from hal %d\n", ret);
+		return ret;
+	}
+
+	mem.size = end_offset.offset + end_offset.size - offset.offset;
 	mem.base = dma_alloc_coherent(ipa3_ctx->pdev, mem.size, &mem.phys_base, GFP_KERNEL);
 	if (!mem.base) {
 		IPAERR("fail to alloc DMA memory\n");
@@ -4063,9 +4415,14 @@ int ipa_get_nat_ct_stats(u16 counter_index,
 		goto destroy_imm;
 	}
 
-	ret = ipahal_parse_stats(IPAHAL_HW_STATS_NAT_CT, NULL, mem.base, out);
-	if (ret)
-		IPAERR("failed to parse stats\n");
+	for (stats_idx = 0; stats_idx < stats_count; stats_idx++) {
+		ret = ipahal_parse_stats(IPAHAL_HW_STATS_NAT_CT, NULL,
+			(u8 *)mem.base + stats_idx * offset.size, &out[stats_idx]);
+		if (ret) {
+			IPAERR("failed to parse stats\n");
+			break;
+		}
+	}
 
 destroy_imm:
 	for (i = 0; i < num_cmd; i++)
@@ -4073,6 +4430,65 @@ destroy_imm:
 free_dma:
 	dma_free_coherent(ipa3_ctx->pdev, mem.size, mem.base, mem.phys_base);
 	return ret;
+}
+
+int ipa_get_nat_ct_stats(u16 counter_index,
+	struct ipahal_stats_nat_ct *out)
+{
+	return ipa_get_nat_ct_stats_range(counter_index, counter_index, out, 1);
+}
+
+/*
+ * ipa_read_nat_ct_stats() - Read a NAT and CT stats counter from SRAM
+ *
+ * Unlike ipa_get_nat_ct_stats(), the counter is read through the SRAM direct
+ * access window: no immediate command is sent and the counter is not cleared,
+ * so it keeps counting from its previous value. Each 64-bit word is read in a
+ * single access, which HW updates atomically.
+ *
+ * The caller must hold an IPA clock vote.
+ */
+int ipa_read_nat_ct_stats(u16 counter_index,
+	struct ipahal_stats_nat_ct *out)
+{
+	struct ipahal_stats_get_offset_nat_ct get_offset = { 0 };
+	struct ipahal_stats_offset offset = { 0 };
+	u64 raw[4];
+	u32 i;
+	int ret;
+
+	if (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0)
+		return -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+
+	if (!(ipa3_ctx->hw_stats && ipa3_ctx->hw_stats->enabled))
+		return -EPERM;
+
+	if (!ipa3_ctx->hw_stats->nat_ct.mmio)
+		return -ENODEV;
+
+	get_offset.counter_index = counter_index;
+	get_offset.max_counters = ipa3_ctx->hw_stats->nat_ct.init.max_counters;
+
+	ret = ipahal_stats_get_offset(IPAHAL_HW_STATS_NAT_CT, &get_offset, &offset);
+	if (ret) {
+		IPAERR("failed to get offset from hal %d\n", ret);
+		return ret;
+	}
+
+	if (offset.size > sizeof(raw)) {
+		IPAERR("counter size %u is larger than %zu\n",
+			offset.size, sizeof(raw));
+		return -EINVAL;
+	}
+
+	for (i = 0; i < offset.size / sizeof(raw[0]); i++)
+		raw[i] = readq_relaxed(ipa3_ctx->hw_stats->nat_ct.mmio +
+			offset.offset + i * sizeof(raw[0]));
+
+	return ipahal_parse_stats(IPAHAL_HW_STATS_NAT_CT, NULL, raw, out);
 }
 
 int ipa_set_nat_ct_stats(u16 counter_index,
@@ -4567,13 +4983,24 @@ static ssize_t drop_show(struct device *dev, struct device_attribute *attr, char
 
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
-			"drop_byte_cnt=%u\n",
+			"drop_byte_cnt=%llu\n",
 			out->client[i].drop_byte_cnt);
 
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
-			"drop_packet_cnt=%u\n",
+			"drop_packet_cnt=%llu\n",
 			out->client[i].drop_packet_cnt);
+
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"accumulated_holb_time=%llu\n",
+				out->client[i].accumulated_holb_time);
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"holb_timer_count=%u\n",
+				out->client[i].holb_timer_count);
+		}
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
 			"\n");
@@ -5142,13 +5569,24 @@ static ssize_t ipa_debugfs_print_drop_stats(struct file *file,
 
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
-			"drop_byte_cnt=%u\n",
+			"drop_byte_cnt=%llu\n",
 			out->client[i].drop_byte_cnt);
 
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
-			"drop_packet_cnt=%u\n",
+			"drop_packet_cnt=%llu\n",
 			out->client[i].drop_packet_cnt);
+
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0) {
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"accumulated_holb_time=%llu\n",
+				out->client[i].accumulated_holb_time);
+			nbytes += scnprintf(dbg_buff + nbytes,
+				IPA_MAX_MSG_LEN - nbytes,
+				"holb_timer_count=%u\n",
+				out->client[i].holb_timer_count);
+		}
 		nbytes += scnprintf(dbg_buff + nbytes,
 			IPA_MAX_MSG_LEN - nbytes,
 			"\n");

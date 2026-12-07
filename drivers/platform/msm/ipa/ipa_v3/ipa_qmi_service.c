@@ -201,8 +201,9 @@ static void ipa3_handle_indication_req(struct qmi_handle *qmi_handle,
 		if (ipa3_qmi_send_endp_desc_indication(&endp_ind))
 			IPAWANERR("Failed to send eth pipe endp desc QMI\n");
 	}
-	if(ipa3_rmnet_ctx.num_mux_channel_eth &&
-			(ipa3_rmnet_ctx.num_mux_channel_eth < QMI_IPA_MAX_RMNET_ETH_INFO_V01))
+	if (ipa3_rmnet_ctx.num_mux_channel_eth &&
+			(ipa3_rmnet_ctx.num_mux_channel_eth <=
+			 QMI_IPA_MAX_RMNET_ETH_INFO_V01))
 	{
 		/* if rmnet_info comes before qmi, send all the cached info using QMI */
 		IPAWANDBG("Sending Rmnet_eth_info QMI\n");
@@ -649,7 +650,7 @@ static int ipa3_check_qmi_response(int rc,
 	if (result != IPA_QMI_RESULT_SUCCESS_V01 &&
 	    ipa3_rmnet_ctx.ipa_rmnet_ssr) {
 		IPAWANERR(
-		"Got bad response %d from request id %d (error %d)\n",
+		"Bad response for qmi request id %d (result %d, error %d)\n",
 		req_id, result, error);
 		return result;
 	}
@@ -1103,34 +1104,36 @@ int ipa3_qmi_filter_request_ex_send(
 		return -EINVAL;
 	}
 
-	for (i = 0; i < req->filter_spec_ex_list_len; i++) {
-		if ((req->filter_spec_ex_list[i].ip_type !=
-			QMI_IPA_IP_TYPE_V4_V01) &&
-			(req->filter_spec_ex_list[i].ip_type !=
-			QMI_IPA_IP_TYPE_V6_V01))
-			{
-				IPAWANDBG("Invalid ip_type i %d %d\n", i, req->filter_spec_ex_list[i].ip_type);
-				return -EINVAL;
-			}
-		if (req->filter_spec_ex_list[i].is_mux_id_valid == false)
-			{
-				IPAWANDBG("Invalid is_mux_id_valid i %d %d\n", i, req->filter_spec_ex_list[i].is_mux_id_valid);
-				return -EINVAL;
-			}
-		if ((req->filter_spec_ex_list[i].filter_action <=
-			QMI_IPA_FILTER_ACTION_INVALID_V01) ||
-			(req->filter_spec_ex_list[i].filter_action >
-			QMI_IPA_FILTER_ACTION_EXCEPTION_V01))
-			{
-				IPAWANDBG("Invalid filter_action i %d %d\n", i, req->filter_spec_ex_list[i].filter_action);
-				return -EINVAL;
-			}
+	if(req->filter_spec_ex_list_valid) {
+		for (i = 0; i < req->filter_spec_ex_list_len; i++) {
+			if ((req->filter_spec_ex_list[i].ip_type !=
+				QMI_IPA_IP_TYPE_V4_V01) &&
+				(req->filter_spec_ex_list[i].ip_type !=
+				QMI_IPA_IP_TYPE_V6_V01))
+				{
+					IPAWANDBG("Invalid ip_type i %d %d\n", i, req->filter_spec_ex_list[i].ip_type);
+					return -EINVAL;
+				}
+			if (req->filter_spec_ex_list[i].is_mux_id_valid == false)
+				{
+					IPAWANDBG("Invalid is_mux_id_valid i %d %d\n", i, req->filter_spec_ex_list[i].is_mux_id_valid);
+					return -EINVAL;
+				}
+			if ((req->filter_spec_ex_list[i].filter_action <=
+				QMI_IPA_FILTER_ACTION_INVALID_V01) ||
+				(req->filter_spec_ex_list[i].filter_action >
+				QMI_IPA_FILTER_ACTION_EXCEPTION_V01))
+				{
+					IPAWANDBG("Invalid filter_action i %d %d\n", i, req->filter_spec_ex_list[i].filter_action);
+					return -EINVAL;
+				}
 
-		if (ipa3_ctx->ipa_tiering_value & IPA_TIERING_DISABLE_NAT) {
-			if ((req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_SRC_NAT_V01) ||
-				(req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_DST_NAT_V01)) {
-			IPAWANDBG("rules with NAT action are disabled by IPA Tiering\n");
-			return -EINVAL;
+			if (ipa3_ctx->ipa_tiering_value & IPA_TIERING_DISABLE_NAT) {
+				if ((req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_SRC_NAT_V01) ||
+					(req->filter_spec_ex_list[i].filter_action == QMI_IPA_FILTER_ACTION_DST_NAT_V01)) {
+				IPAWANDBG("rules with NAT action are disabled by IPA Tiering\n");
+				return -EINVAL;
+				}
 			}
 		}
 	}
@@ -2065,6 +2068,13 @@ static int ipa3_q6_clnt_svc_event_notify_svc_new(struct qmi_handle *qmi,
 		  service->service, service->version, service->instance,
 		  service->node, service->port);
 
+	if (service->service != IPA_Q6_SERVICE_SVC_ID ||
+	    service->instance != IPA_Q6_SERVICE_INS_ID) {
+		IPAWANDBG("ignoring non-IPA QMI svc:%d ins:%d\n",
+			  service->service, service->instance);
+		return 0;
+	}
+
 	if (ipa3_qmi_ctx != NULL) {
 		ipa3_qmi_ctx->server_sq.sq_family = AF_QIPCRTR;
 		ipa3_qmi_ctx->server_sq.sq_node = service->node;
@@ -2089,6 +2099,13 @@ static void ipa3_q6_clnt_svc_event_notify_svc_exit(struct qmi_handle *qmi,
 {
 	IPAWANDBG("QMI svc:%d vers:%d ins:%d node:%d port:%d\n", svc->service,
 		  svc->version, svc->instance, svc->node, svc->port);
+
+	if (svc->service != IPA_Q6_SERVICE_SVC_ID ||
+	    svc->instance != IPA_Q6_SERVICE_INS_ID) {
+		IPAWANDBG("ignoring non-IPA QMI svc:%d ins:%d\n",
+			  svc->service, svc->instance);
+		return;
+	}
 
 	if (!workqueues_stopped)
 		queue_delayed_work(ipa_clnt_req_workqueue,
@@ -2196,7 +2213,7 @@ static struct qmi_msg_handler client_handlers[] = {
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_IPA_INSTALL_UL_FIREWALL_RULES_IND_V01,
-		.ei = ipa3_install_fltr_rule_req_msg_data_v01_ei,
+		.ei = ipa3_configure_ul_firewall_rules_ind_msg_data_v01_ei,
 		.decoded_size = sizeof(
 			struct ipa_configure_ul_firewall_rules_ind_msg_v01),
 		.fn = ipa3_q6_clnt_install_firewall_rules_ind_cb,
@@ -2420,12 +2437,12 @@ int ipa3_vote_for_bus_bw(uint32_t *bw_mbps)
 {
 	int ret;
 
-	IPAWANDBG("Bus BW is %d\n", *bw_mbps);
-
 	if (bw_mbps == NULL) {
 		IPAWANERR("Bus BW is invalid\n");
 		return -EINVAL;
 	}
+
+	IPAWANDBG("Bus BW is %d\n", *bw_mbps);
 
 	ret = ipa3_wwan_set_modem_perf_profile(*bw_mbps);
 	if (ret)

@@ -510,7 +510,7 @@ int ipa_wdi_reg_intf_per_inst(
  	rx_prop[0].hdr_l2_type = in->hdr_info[0].hdr_type;
 	if (ipa_wdi_ctx_list[in->hdl]->wdi_version == IPA_WDI_6)
 		rx_prop[0].rdi = ipa_wdi_ctx_list[in->hdl]->rdi;
- 	if (in->is_meta_data_valid) {
+ 	if (in->is_meta_data_valid && rc_ctx) {
 		mutex_lock(&rc_ctx->rc_lock);
 		list_for_each_entry(wlan_intf, &ipa_rc_wlan_info.head, link) {
 			if(strcmp(wlan_intf->name, in->netdev_name) == 0) {
@@ -1212,17 +1212,19 @@ int ipa_wdi_cleanup_per_inst(ipa_wdi_hdl_t hdl)
 	}
 
 	num_hdr = ipa_wdi_ctx_list[hdl]->is_rx1_used ? 4 : 2;
-	mutex_lock(&rc_ctx->rc_lock);
-	/* clear HM wlan intf entries owned by this instance handle */
-	list_for_each_entry_safe(wlan_intf, tmp,
-		&ipa_rc_wlan_info.head, link) {
-		if (wlan_intf->hdl == hdl) {
-			list_del(&wlan_intf->link);
-			ipa_rc_wlan_info.size--;
-			kfree(wlan_intf);
+	if (rc_ctx) {
+		mutex_lock(&rc_ctx->rc_lock);
+		/* clear HM wlan intf entries owned by this instance handle */
+		list_for_each_entry_safe(wlan_intf, tmp,
+			&ipa_rc_wlan_info.head, link) {
+			if (wlan_intf->hdl == hdl) {
+				list_del(&wlan_intf->link);
+				ipa_rc_wlan_info.size--;
+				kfree(wlan_intf);
+			}
 		}
+		mutex_unlock(&rc_ctx->rc_lock);
 	}
-	mutex_unlock(&rc_ctx->rc_lock);
 
 	/* clear interface list */
 	list_for_each_entry_safe(entry, next,
@@ -1736,7 +1738,12 @@ int ipa_wdi_offload_tx_dp_per_inst(ipa_wdi_hdl_t hdl, struct sk_buff *skb)
 		 * Build a per-call QMAP ULSO template on the stack. segment_size
 		 * is the HW segmentation size = the L4 payload per segment; it
 		 * excludes the IP and transport (TCP/UDP) header sizes and is set
-		 * per-protocol below. gso_size is set to the same value so
+		 * per-protocol below. A GSO skb keeps its own gso_size so the
+		 * original segment boundaries survive: UDP datagrams coalesced
+		 * on RX must egress with their original size, and a forwarded
+		 * TCP skb must not exceed the negotiated MSS. It is capped at
+		 * mtu - delta so no segment exceeds the egress MTU. Non-GSO
+		 * skbs use mtu - delta. gso_size is set to the same value so
 		 * ipa_tx_dp() recognises this as a GSO packet regardless of the
 		 * original packet size (needed for HW checksum offload on small
 		 * frames where the kernel skips SW csum computation).
@@ -1757,11 +1764,14 @@ int ipa_wdi_offload_tx_dp_per_inst(ipa_wdi_hdl_t hdl, struct sk_buff *skb)
 				u16 delta = WDI_IPV4_IS_TCP(iph) ?
 					WDI_ULSO_IPV4_DELTA :
 					WDI_ULSO_IPV4_UDP_DELTA;
+				u16 seg_size = skb_is_gso(skb) ?
+					min_t(u16, orig_gso_size, mtu - delta) :
+					mtu - delta;
 
 				ip_dgram_len = ntohs(iph->tot_len);
-				qmap_hdr.segment_size = htons(mtu - delta);
+				qmap_hdr.segment_size = htons(seg_size);
 				skb = qmap_encapsulate_skb(skb, &qmap_hdr);
-				skb_shinfo(skb)->gso_size = mtu - delta;
+				skb_shinfo(skb)->gso_size = seg_size;
 			}
 		} else if (ntohs(skb->protocol) == ETH_P_IPV6) {
 			unsigned int frag_off = 0;
@@ -1774,12 +1784,15 @@ int ipa_wdi_offload_tx_dp_per_inst(ipa_wdi_hdl_t hdl, struct sk_buff *skb)
 				u16 delta = WDI_IPV6_IS_TCP(iph) ?
 					WDI_ULSO_IPV6_DELTA :
 					WDI_ULSO_IPV6_UDP_DELTA;
+				u16 seg_size = skb_is_gso(skb) ?
+					min_t(u16, orig_gso_size, mtu - delta) :
+					mtu - delta;
 
 				ip_dgram_len = ntohs(ipv6_hdr(skb)->payload_len) +
 					sizeof(struct ipv6hdr);
-				qmap_hdr.segment_size = htons(mtu - delta);
+				qmap_hdr.segment_size = htons(seg_size);
 				skb = qmap_encapsulate_skb(skb, &qmap_hdr);
-				skb_shinfo(skb)->gso_size = mtu - delta;
+				skb_shinfo(skb)->gso_size = seg_size;
 			}
 		}
 

@@ -135,6 +135,8 @@ struct holb_discard_stats {
 	uint32_t num_drp_cnt;
 	uint32_t num_drp_bytes;
 	uint32_t reserved;
+	uint32_t holb_timer_count;      /* HOLB timer expiry count (IPAv7.0+) */
+	uint64_t accumulated_holb_time; /* Accumulated HOLB time (IPAv7.0+) */
 };
 
 struct holb_monitor_stats {

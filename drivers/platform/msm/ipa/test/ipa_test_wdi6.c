@@ -1024,6 +1024,13 @@ static int ipa_wdi6_setup_pipes(bool enable)
 	{
 		int ep_idx_tx = ipa_get_ep_mapping(TEST_WDI6_CONS_MACRO);
 		int ep_idx_rx = ipa_get_ep_mapping(TEST_WDI6_PROD_MACRO);
+		if (ep_idx_tx == -1 || ep_idx_rx == -1) {
+			IPA_UT_ERR("failed to get ep mapping tx=%d rx=%d\n",
+				ep_idx_tx, ep_idx_rx);
+			kfree(in_param);
+			kfree(out_param);
+			return -EFAULT;
+		}
 		struct ipa3_ep_context *ep_tx_ctx = &ipa3_ctx->ep[ep_idx_tx];
 		struct ipa3_ep_context *ep_rx_ctx = &ipa3_ctx->ep[ep_idx_rx];
 		/* WDI6 uses wdi4 scratch format; wifi_rp_address = transfer ring DB SMMU IOVA */
@@ -1082,6 +1089,12 @@ static int ipa_wdi6_setup_pipes(bool enable)
 
 	rx_uc_db = ioremap(test_wdi6_ctx->rx_uc_db_pa, DB_REGISTER_SIZE);
 	tx_uc_db = ioremap(test_wdi6_ctx->tx_uc_db_pa, DB_REGISTER_SIZE);
+	if (!tx_uc_db) {
+		IPA_UT_ERR("failed to ioremap tx_uc_db\n");
+		kfree(in_param);
+		kfree(out_param);
+		return -ENOMEM;
+	}
 
 	/* setup db registers */
 	*(u32 *)test_wdi6_ctx->rx_transfer_ring_db.base = rx_uc_db_local;

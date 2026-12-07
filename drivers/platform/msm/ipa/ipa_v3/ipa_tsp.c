@@ -227,6 +227,14 @@ int ipa_tsp_set_egr_ep(u8 index, const struct ipa_ioc_tsp_egress_prod_params *in
 	u32 regval, ep_index, ep_tc_mask, new_tc_range_mask;
 	struct ipa_ep_cfg_prod_cfg prod_cfg;
 	bool cleanup = false;
+	/*
+	 * QCTDD13332321: max_burst is a byte count too narrow to reach the
+	 * stale bucket byte, so no runtime check is needed. Fail the build if
+	 * it is widened without adding a range check here.
+	 */
+	BUILD_BUG_ON(BITS_PER_BYTE *
+		     sizeof_field(struct ipa_ioc_tsp_egress_prod_params,
+				  max_burst) > IPA_TSP_PROD_BUCKET_WA_MAX_BITS);
 
 	ep_tc_mask = GENMASK(input->tc_hi, input->tc_lo);
 	new_tc_range_mask = ipa3_ctx->tsp.egr_tc_range_mask;

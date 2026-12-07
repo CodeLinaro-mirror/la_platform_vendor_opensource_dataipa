@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/errno.h>
 #include <linux/init.h>
 #include "ipa.h"
 #include <linux/kernel.h>
@@ -136,6 +137,7 @@ static const char *ipareg_name_to_str[IPA_REG_MAX] = {
 	__stringify(IPA_HPS_SEQUENCER_FIRST),
 	__stringify(IPA_HPS_SEQUENCER_LAST),
 	__stringify(IPA_CLKON_CFG),
+	__stringify(IPA_CLKON_CFG_1),
 	__stringify(IPA_QTIME_TIMESTAMP_CFG),
 	__stringify(IPA_TIMERS_PULSE_GRAN_CFG),
 	__stringify(IPA_TIMERS_XO_CLK_DIV_CFG),
@@ -6385,6 +6387,9 @@ static struct ipahal_reg_obj ipahal_reg_objs[IPA_HW_MAX][IPA_REG_MAX] = {
 	[IPA_HW_v7_0][IPA_CLKON_CFG] = {
 		ipareg_construct_clkon_cfg_v4_5, ipareg_parse_clkon_cfg_v4_5,
 		0x00000050, 0, 0, 0, 0, 0},
+	[IPA_HW_v7_0][IPA_CLKON_CFG_1] = {
+		ipareg_construct_dummy, ipareg_parse_dummy,
+		0x0000004C, 0, 0, 0, 0, 0},
 	[IPA_HW_v7_0][IPA_ROUTE] = {
 		ipareg_construct_route_v5_0, ipareg_parse_dummy,
 		0x00000054, 0, 0, 0, 0, 0},
@@ -7511,7 +7516,6 @@ u32 ipahal_get_reg_base(void)
 		return ipahal_ctx->ipa_cfg_offset;
 }
 
-
 /*
  * Specific functions
  * These functions supply specific register values for specific operations
@@ -7521,6 +7525,70 @@ u32 ipahal_get_reg_base(void)
  *  and cannot be generically defined. For such operations we define these
  *  specific functions.
  */
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+/**
+ * ipahal_set_turbo_l3_cgcs() - Set Turbo_L3 clock-gating controls
+ * @open: true to open the required CGCs, false to close them
+ *
+ * Return: 0 on success or -EIO when the register update cannot be verified.
+ */
+static int ipahal_set_turbo_l3_cgcs(bool open)
+{
+	const char *action = open ? "open" : "close";
+	u32 clkon_cfg;
+	u32 clkon_cfg_1;
+	const u32 clkon_cfg_mask = IPA_CLKON_CFG_OPEN_MISC_BMSK |
+		IPA_CLKON_CFG_OPEN_TX_0_BMSK;
+	const u32 clkon_cfg_val = open ? clkon_cfg_mask : 0;
+	const u32 clkon_cfg_1_mask =
+		IPA_CLKON_CFG_1_CGC_OPEN_CRYPTO_BMSK_V7_0;
+	const u32 clkon_cfg_1_val = open ? clkon_cfg_1_mask : 0;
+
+	if (ipahal_ctx->hw_type < IPA_HW_v7_0)
+		return 0;
+
+	clkon_cfg = ipahal_read_reg(IPA_CLKON_CFG);
+	clkon_cfg &= ~clkon_cfg_mask;
+	clkon_cfg |= clkon_cfg_val;
+	ipahal_write_reg(IPA_CLKON_CFG, clkon_cfg);
+
+	clkon_cfg_1 = ipahal_read_reg(IPA_CLKON_CFG_1);
+	clkon_cfg_1 &= ~clkon_cfg_1_mask;
+	clkon_cfg_1 |= clkon_cfg_1_val;
+	ipahal_write_reg(IPA_CLKON_CFG_1, clkon_cfg_1);
+
+	clkon_cfg = ipahal_read_reg(IPA_CLKON_CFG);
+	clkon_cfg_1 = ipahal_read_reg(IPA_CLKON_CFG_1);
+	if ((clkon_cfg & clkon_cfg_mask) != clkon_cfg_val ||
+	    (clkon_cfg_1 & clkon_cfg_1_mask) != clkon_cfg_1_val) {
+		IPAHAL_ERR("failed to %s Turbo_L3 CGCs\n", action);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/**
+ * ipahal_open_turbo_l3_cgcs() - Open Turbo_L3 clock-gating controls
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int ipahal_open_turbo_l3_cgcs(void)
+{
+	return ipahal_set_turbo_l3_cgcs(true);
+}
+
+/**
+ * ipahal_close_turbo_l3_cgcs() - Close Turbo_L3 clock-gating controls
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int ipahal_close_turbo_l3_cgcs(void)
+{
+	return ipahal_set_turbo_l3_cgcs(false);
+}
+#endif
 
 void ipahal_get_aggr_force_close_valmask(int ep_idx,
 	struct ipahal_reg_valmask *valmask)

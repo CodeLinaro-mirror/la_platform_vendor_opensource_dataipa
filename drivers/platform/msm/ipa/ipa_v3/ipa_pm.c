@@ -847,10 +847,8 @@ int ipa_pm_register(struct ipa_pm_register_params *params, u32 *hdl)
 		IPA_PM_ERR(":kzalloc err.\n");
 		return -ENOMEM;
 	}
-	mutex_unlock(&ipa_pm_ctx->client_mutex);
-
 	client = ipa_pm_ctx->clients[*hdl];
-
+	/* Init fields before releasing client_mutex; stats reads under it */
 	spin_lock_init(&client->state_lock);
 
 	INIT_DELAYED_WORK(&client->deactivate_work,
@@ -865,6 +863,8 @@ int ipa_pm_register(struct ipa_pm_register_params *params, u32 *hdl)
 	client->group = params->group;
 	client->hdl = *hdl;
 	client->skip_clk_vote = params->skip_clk_vote;
+	mutex_unlock(&ipa_pm_ctx->client_mutex);
+
 	client->wlock = wakeup_source_register(NULL, client->name);
 	if (!client->wlock) {
 		IPA_PM_ERR("IPA wakeup source register failed %s\n",
@@ -1625,8 +1625,9 @@ bool ipa_get_pm_client_stats_filled(struct pm_client_stats *pm_stats_ptr,
 	unsigned long flags;
 	int i;
 
-	client = ipa_pm_ctx->clients[pm_client_index];
+	/* Read clients[] under client_mutex; deregister frees under it */
 	mutex_lock(&ipa_pm_ctx->client_mutex);
+	client = ipa_pm_ctx->clients[pm_client_index];
 	if (client == NULL) {
 		mutex_unlock(&ipa_pm_ctx->client_mutex);
 		return false;

@@ -4154,6 +4154,19 @@ struct ipa_ioc_get_qos_config {
 };
 
 /**
+ * struct ipa_drop_stats - Drop Stats
+ * @drop_packet_cnt: Drop Packet Count
+ * @drop_byte_cnt: Drop byte Count
+ * @holb_timer_count: HOLB timer expiry count (IPA HW v7.0+ only, 0 otherwise)
+ * @accumulated_holb_time: accumulated HOLB time (IPA HW v7.0+ only, 0 otherwise)
+ */
+struct ipa_drop_stats {
+	uint64_t drop_packet_cnt;
+	uint64_t drop_byte_cnt;
+	uint32_t holb_timer_count;
+	uint64_t accumulated_holb_time;
+};
+/**
  *   actual IOCTLs supported by IPA driver
  */
 #define IPA_IOC_COAL_EVICT_POLICY _IOWR(IPA_IOC_MAGIC, \

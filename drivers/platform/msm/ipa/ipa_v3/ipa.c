@@ -159,8 +159,14 @@ struct ipa_ready_cb_info {
 	void *user_data;
 };
 
+/* Shared /sys/kernel/ipa kobject, used by ipa_sysfs_init() and ipa_rc_init(). */
+static struct kobject *ipa_root_kobj = NULL;
+static int ipa_root_kobj_refs = 0;
+static DEFINE_MUTEX(ipa_root_kobj_lock);
+
 static void ipa3_start_tag_process(struct work_struct *work);
 static DECLARE_WORK(ipa3_tag_work, ipa3_start_tag_process);
+struct work_struct update_drop_stats_work;
 
 static void ipa3_transport_release_resource(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ipa3_transport_release_resource_work,
@@ -225,6 +231,34 @@ static int ipa3_debug_log_init(void);
 static void ipa3_debug_log_destroy(void);
 
 ssize_t ipa3_update_config(const char *buff);
+
+/* Gets (creating on first call) a counted reference; pair with ipa_put_kobj(). */
+struct kobject *ipa_get_kobj(void)
+{
+	mutex_lock(&ipa_root_kobj_lock);
+	if (!ipa_root_kobj) {
+		ipa_root_kobj = kobject_create_and_add("ipa", kernel_kobj);
+		if (!ipa_root_kobj) {
+			mutex_unlock(&ipa_root_kobj_lock);
+			return NULL;
+		}
+	}
+	ipa_root_kobj_refs++;
+	mutex_unlock(&ipa_root_kobj_lock);
+	return ipa_root_kobj;
+}
+
+/* Releases a reference from ipa_get_kobj(); frees once the last one drops. */
+void ipa_put_kobj(void)
+{
+	mutex_lock(&ipa_root_kobj_lock);
+	if (--ipa_root_kobj_refs <= 0) {
+		kobject_put(ipa_root_kobj);
+		ipa_root_kobj = NULL;
+		ipa_root_kobj_refs = 0;
+	}
+	mutex_unlock(&ipa_root_kobj_lock);
+}
 
 static struct ipa3_plat_drv_res ipa3_res = {0, };
 
@@ -1721,22 +1755,7 @@ ipa3_find_duplicate_qos_config(struct ipa_ioc_qos_config *qos_param)
 	struct ipa3_qos_config_node *node;
 
 	list_for_each_entry(node, &ipa3_ctx->qos_config_list, list) {
-		if (node->config.traffic_class == qos_param->traffic_class &&
-			node->config.flt_cat == qos_param->flt_cat &&
-			node->config.ip_type == qos_param->ip_type &&
-			node->config.src_ip_addr == qos_param->src_ip_addr &&
-			node->config.dst_ip_addr == qos_param->dst_ip_addr &&
-			node->config.src_port_start == qos_param->src_port_start &&
-			node->config.src_port_end == qos_param->src_port_end &&
-			node->config.dst_port_start == qos_param->dst_port_start &&
-			node->config.dst_port_end == qos_param->dst_port_end &&
-			node->config.protocol == qos_param->protocol &&
-			node->config.dscp == qos_param->dscp &&
-			node->config.pcp == qos_param->pcp &&
-			!memcmp(node->config.src_v6_ip_addr, qos_param->src_v6_ip_addr, sizeof(qos_param->src_v6_ip_addr)) &&
-			!memcmp(node->config.dst_v6_ip_addr, qos_param->dst_v6_ip_addr, sizeof(qos_param->dst_v6_ip_addr)) &&
-			!memcmp(node->config.dst_mac_addr, qos_param->dst_mac_addr, sizeof(qos_param->dst_mac_addr)) &&
-			!memcmp(node->config.src_mac_addr, qos_param->src_mac_addr, sizeof(qos_param->src_mac_addr)))
+		if (ipa3_qos_config_spec_equal(&node->config, qos_param))
 			return node;
 	}
 	return NULL;
@@ -1754,7 +1773,9 @@ static void ipa3_release_qos_cache_slot(void)
 	mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 }
 
-static int ipa3_save_qos_params(struct ipa_ioc_qos_config *qos_param)
+static int ipa3_save_qos_params(struct ipa_ioc_qos_config *qos_param,
+				struct ipa3_qos_hw_rule *rules,
+				uint16_t num_rules)
 {
 	struct ipa3_qos_config_node *new_node, *pos;
 
@@ -1764,10 +1785,17 @@ static int ipa3_save_qos_params(struct ipa_ioc_qos_config *qos_param)
 		/* The ADD path reserved a cache slot for this node; give it
 		 * back since no node will be inserted. */
 		ipa3_release_qos_cache_slot();
+		/* No node to hang the installed rules off; remove them. */
+		if (num_rules)
+			ipa_be_qos_discard_rules(rules, num_rules);
+		kfree(rules);
 		return -ENOMEM;
 	}
 
 	new_node->config = *qos_param;
+	/* kmalloc, not kzalloc — initialise explicitly. */
+	new_node->rules = rules;
+	new_node->num_rules = num_rules;
 
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	new_node->qos_id = ++ipa3_ctx->qos_id_counter;
@@ -1797,6 +1825,31 @@ inserted:
 	return 0;
 }
 
+/* Release a node's per-rule proc_ctx references and drop the rule array.
+ * The backend normally drains these before the node is freed (rules == NULL by
+ * then, so this is a no-op); it is the fallback for teardown paths that free a
+ * node directly. config mirrors rules[0], so iterating rules[] releases that
+ * one exactly once. */
+static void ipa3_qos_node_release_rules(struct ipa3_qos_config_node *node)
+{
+	uint16_t i;
+
+	if (!node->num_rules) {
+		/* Install-time alloc failure: the mirror is the only record. */
+		if (node->config.proc_ctx_hdl)
+			__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+	} else {
+		for (i = 0; i < node->num_rules; i++)
+			if (node->rules[i].proc_ctx_hdl)
+				__ipa3_release_hdr_proc_ctx(node->rules[i].proc_ctx_hdl);
+	}
+	kfree(node->rules);
+	node->rules = NULL;
+	node->num_rules = 0;
+	node->config.qos_rule_hdl = 0;
+	node->config.proc_ctx_hdl = 0;
+}
+
 static int ipa3_delete_qos_params(struct ipa_ioc_qos_config *qos_param)
 {
 	struct ipa3_qos_config_node *node, *tmp;
@@ -1810,22 +1863,8 @@ static int ipa3_delete_qos_params(struct ipa_ioc_qos_config *qos_param)
 			match = (node->qos_id == qos_param->qos_rule_hdl);
 		} else {
 			/* Field-based delete */
-			match = (node->config.traffic_class == qos_param->traffic_class &&
-				node->config.flt_cat == qos_param->flt_cat &&
-				node->config.ip_type == qos_param->ip_type &&
-				node->config.src_ip_addr == qos_param->src_ip_addr &&
-				node->config.dst_ip_addr == qos_param->dst_ip_addr &&
-				node->config.src_port_start == qos_param->src_port_start &&
-				node->config.src_port_end == qos_param->src_port_end &&
-				node->config.dst_port_start == qos_param->dst_port_start &&
-				node->config.dst_port_end == qos_param->dst_port_end &&
-				node->config.protocol == qos_param->protocol &&
-				node->config.dscp == qos_param->dscp &&
-				node->config.pcp == qos_param->pcp &&
-				!memcmp(node->config.src_v6_ip_addr, qos_param->src_v6_ip_addr, sizeof(qos_param->src_v6_ip_addr)) &&
-				!memcmp(node->config.dst_v6_ip_addr, qos_param->dst_v6_ip_addr, sizeof(qos_param->dst_v6_ip_addr)) &&
-				!memcmp(node->config.dst_mac_addr, qos_param->dst_mac_addr, sizeof(qos_param->dst_mac_addr)) &&
-				!memcmp(node->config.src_mac_addr, qos_param->src_mac_addr, sizeof(qos_param->src_mac_addr)));
+			match = ipa3_qos_config_spec_equal(&node->config,
+							   qos_param);
 		}
 
 		if (match) {
@@ -1839,8 +1878,7 @@ static int ipa3_delete_qos_params(struct ipa_ioc_qos_config *qos_param)
 			}
 			IPADBG("refcount dropped to 0, deleting cache node.\n");
 			list_del(&node->list);
-			if (node->config.proc_ctx_hdl)
-				__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+			ipa3_qos_node_release_rules(node);
 			kfree(node);
 			ipa3_ctx->num_qos_configs--;
 			IPADBG("Stored qos configs count now: %d\n", ipa3_ctx->num_qos_configs);
@@ -1862,8 +1900,7 @@ static void ipa3_flush_qos_params(void)
 	mutex_lock(&ipa3_ctx->msg_qos_param_lock);
 	list_for_each_entry_safe(node, tmp, &ipa3_ctx->qos_config_list, list) {
 		list_del(&node->list);
-		if (node->config.proc_ctx_hdl)
-			__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+		ipa3_qos_node_release_rules(node);
 		kfree(node);
 	}
 	ipa3_ctx->num_qos_configs = 0;
@@ -1902,6 +1939,9 @@ static int ipa3_send_qos_param_msg(unsigned long usr_param)
 	struct ipa_ioc_qos_config *qos_param;
 	struct ipa_msg_meta msg_meta;
 	void *buff;
+	/* Ownership moves to the cache node in ipa3_save_qos_params(). */
+	struct ipa3_qos_hw_rule *qos_rules = NULL;
+	uint16_t num_qos_rules = 0;
 
 	IPADBG("Received ioctl qos\n");
 	memset(&msg_meta, 0, sizeof(msg_meta));
@@ -1982,13 +2022,21 @@ static int ipa3_send_qos_param_msg(unsigned long usr_param)
 		ipa3_ctx->num_qos_configs++;
 		mutex_unlock(&ipa3_ctx->msg_qos_param_lock);
 
-		retval = ipa_be_install_qos_route_rule(qos_param);
+		/* Catch-all filters are flow-gated here: only clients that
+		 * already have a live matching flow get a rule, found by
+		 * scanning the NAT/CT cache. Filters that name a MAC or dst IP
+		 * install unchanged. A filter with no matching flow yet stays
+		 * dormant and installs on its next matching flow. */
+		retval = ipa_be_install_qos_route_rule_at_add(qos_param,
+							      &qos_rules,
+							      &num_qos_rules);
 		if (retval) {
 			IPAERR("ipa_be_install_qos_rules failed: %d\n", retval);
 			/* No cache node will be created; release the slot
 			 * reserved above so a failing ADD does not permanently
 			 * consume cap headroom. */
 			ipa3_release_qos_cache_slot();
+			kfree(qos_rules);
 			kfree(qos_param);
 			return retval;
 		}
@@ -2055,7 +2103,7 @@ static int ipa3_send_qos_param_msg(unsigned long usr_param)
 	}
 
 	if (qos_param->qos_param_evt_type == IPA_QOS_PARAM_ADD_EVENT)
-		ipa3_save_qos_params(qos_param);
+		ipa3_save_qos_params(qos_param, qos_rules, num_qos_rules);
 	else if (qos_param->qos_param_evt_type == IPA_QOS_PARAM_DELETE_EVENT)
 		ipa3_delete_qos_params(qos_param);
 	else if (qos_param->qos_param_evt_type == IPA_QOS_PARAM_FLUSH_EVENT)
@@ -8198,7 +8246,8 @@ static int ipa3_setup_apps_pipes(void)
 	if (!ipa3_ctx->ipa_config_is_mhi || ipa3_ctx->ipa_mhi_eth) {
 		memset(&sys_in, 0, sizeof(struct ipa_sys_connect_params));
 		sys_in.client = IPA_CLIENT_APPS_LAN_PROD;
-		sys_in.desc_fifo_sz = IPA_SYS_TX_DATA_DESC_FIFO_SZ;
+		sys_in.desc_fifo_sz = ipa3_ctx->ulso_supported ?
+			IPA_ULSO_LAN_PROD_DESC_FIFO_SZ : IPA_SYS_TX_DATA_DESC_FIFO_SZ;
 		sys_in.ipa_ep_cfg.mode.mode = IPA_BASIC;
 		if (ipa3_ctx->ulso_supported) {
 			sys_in.ipa_ep_cfg.ulso.ipid_min_max_idx =
@@ -8940,11 +8989,75 @@ static int ipa3_get_clks(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+/**
+ * ipa3_manages_turbo_l3_cgcs() - Check whether IPA controls Turbo_L3 CGCs
+ *
+ * Return: true when this is a non-VM IPA7+ instance.
+ */
+static bool ipa3_manages_turbo_l3_cgcs(void)
+{
+	return ipa3_ctx->ipa_hw_type >= IPA_HW_v7_0 &&
+		!ipa3_ctx->ipa_v2x_vm;
+}
+
+/**
+ * ipa3_needs_turbo_l3_exit() - Check whether a clock plan must close CGCs
+ * @clk_rate: Requested IPA clock rate
+ *
+ * Return: true when Turbo_L3 CGCs are open and the requested rate is lower.
+ */
+static bool ipa3_needs_turbo_l3_exit(u32 clk_rate)
+{
+	return clk_rate != ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3 &&
+		ipa3_ctx->turbo_l3_cgcs_open;
+}
+
+/**
+ * ipa3_close_turbo_l3_cgcs() - Close the tracked Turbo_L3 CGCs
+ */
+static void ipa3_close_turbo_l3_cgcs(void)
+{
+	int ret;
+
+	if (!ipa3_ctx->turbo_l3_cgcs_open)
+		return;
+
+	ret = ipahal_close_turbo_l3_cgcs();
+	if (!ret)
+		ipa3_ctx->turbo_l3_cgcs_open = false;
+	else
+		IPAERR("failed to close Turbo_L3 CGCs: %d\n", ret);
+}
+
+/**
+ * ipa3_open_turbo_l3_cgcs() - Open CGCs required while running at Turbo_L3
+ */
+static void ipa3_open_turbo_l3_cgcs(void)
+{
+	int ret;
+
+	/* IPA7+ requires MISC, TX_0, and CRYPTO open at Turbo_L3. */
+	if (!ipa3_manages_turbo_l3_cgcs())
+		return;
+
+	/* Retain cleanup state if the register update is only partial. */
+	ipa3_ctx->turbo_l3_cgcs_open = true;
+	ret = ipahal_open_turbo_l3_cgcs();
+	if (ret)
+		IPAERR("failed to open Turbo_L3 CGCs: %d\n", ret);
+}
+#endif
+
 /**
  * _ipa_enable_clks_v3_0() - Enable IPA clocks.
  */
 void _ipa_enable_clks_v3_0(void)
 {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	bool turbo_l3;
+#endif
+
 #ifdef CONFIG_GH_MSGQ
 	int ret;
 
@@ -8958,14 +9071,36 @@ void _ipa_enable_clks_v3_0(void)
 			complete(&ipa3_ctx->msgq_desc.req_complete);
 			IPAERR("clock vote failed %d\n", ret);
 		}
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		return;
+#else
 	} else
 #endif
+#endif
 	{
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		turbo_l3 = ipa3_manages_turbo_l3_cgcs() &&
+			ipa3_ctx->curr_ipa_clk_rate ==
+			ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3;
+#endif
+
 		IPADBG_LOW("curr_ipa_clk_rate=%d", ipa3_ctx->curr_ipa_clk_rate);
 		if (ipa3_clk) {
 			IPADBG_LOW("enabling gcc_ipa_clk\n");
 			clk_prepare(ipa3_clk);
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+			/* Start below Turbo_L3 so the CGCs can be opened first. */
+			if (turbo_l3)
+				clk_set_rate(ipa3_clk,
+					     ipa3_ctx->ctrl->ipa_clk_rate_turbo_l1);
+#endif
 			clk_enable(ipa3_clk);
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+			if (turbo_l3)
+				ipa3_open_turbo_l3_cgcs();
+#endif
 			clk_set_rate(ipa3_clk, ipa3_ctx->curr_ipa_clk_rate);
 		}
 
@@ -9002,6 +9137,112 @@ static unsigned int ipa3_get_bus_vote(void)
 	return idx;
 }
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+/**
+ * ipa3_set_icc_vote() - Apply the interconnect vote for a clock plan
+ * @idx: IPA interconnect clock-plan index
+ *
+ * Return: 0 on success or the first interconnect vote error.
+ */
+static int ipa3_set_icc_vote(int idx)
+{
+	int i;
+	int ret;
+	int result = 0;
+
+	for (i = 0; i < ipa3_ctx->icc_num_paths; i++) {
+		if (ipa3_ctx->ctrl->icc_path[i]) {
+			ret = icc_set_bw(ipa3_ctx->ctrl->icc_path[i],
+					 ipa3_ctx->icc_clk[idx][i][IPA_ICC_AB],
+					 ipa3_ctx->icc_clk[idx][i][IPA_ICC_IB]);
+			if (ret) {
+				WARN(1, "path %d bus scaling failed", i);
+				if (!result)
+					result = ret;
+			}
+		}
+		IPADBG_CLK("IPA ICC Voting for BW %d Path Completed\n", i);
+	}
+
+	return result;
+}
+
+/**
+ * ipa3_enter_turbo_l3() - Enable Turbo_L3 clocks, CGCs, and bandwidth vote
+ */
+static void ipa3_enter_turbo_l3(void)
+{
+	ipa3_open_turbo_l3_cgcs();
+
+	if (ipa3_clk)
+		clk_set_rate(ipa3_clk,
+			     ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3);
+	ipa3_set_icc_vote(IPA_ICC_TURBO_L3);
+}
+
+/**
+ * ipa3_exit_turbo_l3() - Leave Turbo_L3 and close its CGCs
+ * @clk_rate: Target IPA clock rate
+ * @idx: Target IPA interconnect clock-plan index
+ *
+ * CGCs remain open if changing the clock rate or bandwidth vote fails.
+ */
+static void ipa3_exit_turbo_l3(u32 clk_rate, int idx)
+{
+	int ret;
+	bool exit_failed = false;
+
+	if (ipa3_clk) {
+		ret = clk_set_rate(ipa3_clk, clk_rate);
+		if (ret) {
+			IPAERR("failed to exit Turbo_L3 clock rate: %d\n", ret);
+			exit_failed = true;
+		}
+	}
+
+	ret = ipa3_set_icc_vote(idx);
+	if (ret) {
+		IPAERR("failed to exit Turbo_L3 ICC vote: %d\n", ret);
+		exit_failed = true;
+	}
+
+	if (exit_failed)
+		return;
+
+	/* Keep the CGCs open if either exit operation fails. */
+	ipa3_close_turbo_l3_cgcs();
+}
+
+/**
+ * ipa3_set_active_clock_plan() - Apply an active IPA clock and bandwidth plan
+ * @clk_rate: Target IPA clock rate
+ * @idx: Target IPA interconnect clock-plan index
+ */
+static void ipa3_set_active_clock_plan(u32 clk_rate, int idx)
+{
+	if (ipa3_manages_turbo_l3_cgcs() &&
+	    clk_rate == ipa3_ctx->ctrl->ipa_clk_rate_turbo_l3) {
+		ipa3_enter_turbo_l3();
+	} else if (ipa3_needs_turbo_l3_exit(clk_rate)) {
+		ipa3_exit_turbo_l3(clk_rate, idx);
+	} else {
+		if (ipa3_clk)
+			clk_set_rate(ipa3_clk, clk_rate);
+		ipa3_set_icc_vote(idx);
+	}
+}
+
+/**
+ * ipa3_exit_turbo_l3_before_gating() - Leave Turbo_L3 before IPA clocks gate
+ */
+static void ipa3_exit_turbo_l3_before_gating(void)
+{
+	if (ipa3_ctx->turbo_l3_cgcs_open)
+		ipa3_exit_turbo_l3(ipa3_ctx->ctrl->ipa_clk_rate_turbo_l1,
+				   IPA_ICC_TURBO_L1);
+}
+#endif
+
 /**
  * ipa3_enable_clks() - Turn on IPA clocks
  *
@@ -9011,7 +9252,13 @@ static unsigned int ipa3_get_bus_vote(void)
 void ipa3_enable_clks(void)
 {
 	int idx;
+#ifndef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
 	int i;
+#endif
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	int initial_idx;
+	bool turbo_l3;
+#endif
 
 	if (!IPA_IS_REGULAR_CLK_MODE(ipa3_ctx->ipa3_hw_mode)) {
 		IPAERR("not supported in this mode\n");
@@ -9021,8 +9268,17 @@ void ipa3_enable_clks(void)
 	IPADBG("enabling IPA clocks and bus voting\n");
 
 	idx = ipa3_get_bus_vote();
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	turbo_l3 = ipa3_manages_turbo_l3_cgcs() &&
+		idx == IPA_ICC_TURBO_L3;
+	/* Defer the Turbo_L3 ICC vote until the CGCs are open. */
+	initial_idx = turbo_l3 ? IPA_ICC_TURBO_L1 : idx;
+#endif
 
 	IPADBG_CLK("IPA ICC Voting for BW Started\n");
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	ipa3_set_icc_vote(initial_idx);
+#else
 	for (i = 0; i < ipa3_ctx->icc_num_paths; i++) {
 		if (ipa3_ctx->ctrl->icc_path[i] &&
 			icc_set_bw(
@@ -9032,11 +9288,24 @@ void ipa3_enable_clks(void)
 			WARN(1, "path %d bus scaling failed", i);
 			IPADBG_CLK("IPA ICC Voting for BW %d Path Completed\n", i);
 	}
+#endif
 	IPADBG_CLK("IPA ICC Voting for BW Finished\n");
 
 	IPADBG_CLK("Enabling IPA Clocks Started\n");
 	ipa3_ctx->ctrl->ipa3_enable_clks();
 	IPADBG_CLK("Enabling IPA Clocks Finished\n");
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	if (ipa3_needs_turbo_l3_exit(ipa3_ctx->curr_ipa_clk_rate))
+		ipa3_exit_turbo_l3(ipa3_ctx->curr_ipa_clk_rate, idx);
+
+	if (turbo_l3) {
+		if (!ipa3_clk)
+			ipa3_open_turbo_l3_cgcs();
+
+		ipa3_set_icc_vote(idx);
+	}
+#endif
 	atomic_set(&ipa3_ctx->ipa_clk_vote, 1);
 }
 
@@ -9108,6 +9377,10 @@ void ipa3_disable_clks(void)
 			ipa_assert();
 		}
 	}
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	ipa3_exit_turbo_l3_before_gating();
+#endif
 
 	IPADBG_CLK("Disabling IPA Clocks Started\n");
 	ipa3_ctx->ctrl->ipa3_disable_clks();
@@ -9461,7 +9734,14 @@ static void ipa_dec_clients_disable_clks_on_wq(struct work_struct *work)
 
 static void ipa_inc_clients_enable_clks_on_wq(struct work_struct *work)
 {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Serialize clock plan and Turbo_L3 CGC updates. */
+	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	ipa3_enable_clks();
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	IPAERR("unexpected clk access, clock on IPA to save reg");
 	ipa_assert();
 }
@@ -9554,7 +9834,9 @@ void ipa3_dec_release_wakelock(void)
 int ipa3_set_clock_plan_from_pm(int idx)
 {
 	u32 clk_rate;
+#ifndef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
 	int i;
+#endif
 
 	IPADBG_LOW("idx = %d\n", idx);
 
@@ -9568,7 +9850,13 @@ int ipa3_set_clock_plan_from_pm(int idx)
 		return 0;
 	}
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	if (idx <= IPA_ICC_NONE || idx >= IPA_ICC_LVL_MAX ||
+	    (ipa3_ctx->ipa_hw_type < IPA_HW_v7_0 &&
+	     idx > IPA_ICC_TURBO)) {
+#else
 	if (idx <= 0 || idx >= 5) {
+#endif
 		IPAERR("bad voltage\n");
 		return -EINVAL;
 	}
@@ -9592,10 +9880,30 @@ int ipa3_set_clock_plan_from_pm(int idx)
 	}
 
 	if (clk_rate == ipa3_ctx->curr_ipa_clk_rate) {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		/* Serialize rate changes with clock enable and disable. */
+		mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+		if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0 &&
+		    ipa3_needs_turbo_l3_exit(clk_rate))
+			ipa3_exit_turbo_l3(clk_rate, idx);
+		mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 		IPADBG_LOW("Same voltage\n");
 		return 0;
 	}
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Serialize rate changes with clock enable and disable. */
+	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
+	ipa3_ctx->ipa3_active_clients.bus_vote_idx = idx;
+	IPADBG_LOW("setting clock rate to %u\n", ipa3_ctx->curr_ipa_clk_rate);
+	if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0)
+		ipa3_set_active_clock_plan(clk_rate, idx);
+	else
+		IPADBG_LOW("clocks are gated, not setting rate\n");
+	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#else
 	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
 	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
 	ipa3_ctx->ipa3_active_clients.bus_vote_idx = idx;
@@ -9618,6 +9926,7 @@ int ipa3_set_clock_plan_from_pm(int idx)
 		IPADBG_LOW("clocks are gated, not setting rate\n");
 	}
 	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	IPADBG_LOW("Done\n");
 
 	return 0;
@@ -9628,7 +9937,9 @@ int ipa3_set_required_perf_profile(enum ipa_voltage_level floor_voltage,
 {
 	enum ipa_voltage_level needed_voltage;
 	u32 clk_rate;
+#ifndef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
 	int i;
+#endif
 	int idx;
 
 	if (!IPA_IS_REGULAR_CLK_MODE(ipa3_ctx->ipa3_hw_mode)) {
@@ -9690,10 +10001,30 @@ int ipa3_set_required_perf_profile(enum ipa_voltage_level floor_voltage,
 	}
 
 	if (clk_rate == ipa3_ctx->curr_ipa_clk_rate) {
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+		/* Serialize rate changes with clock enable and disable. */
+		mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+		if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0 &&
+		    ipa3_needs_turbo_l3_exit(clk_rate))
+			ipa3_exit_turbo_l3(clk_rate, ipa3_get_bus_vote());
+		mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 		IPADBG_LOW("Same voltage\n");
 		return 0;
 	}
 
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Serialize rate changes with clock enable and disable. */
+	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
+	idx = ipa3_get_bus_vote();
+	IPADBG_LOW("setting clock rate to %u\n", ipa3_ctx->curr_ipa_clk_rate);
+	if (atomic_read(&ipa3_ctx->ipa3_active_clients.cnt) > 0)
+		ipa3_set_active_clock_plan(clk_rate, idx);
+	else
+		IPADBG_LOW("clocks are gated, not setting rate\n");
+	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#else
 	/* Hold the mutex to avoid race conditions with ipa3_enable_clocks() */
 	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
 	ipa3_ctx->curr_ipa_clk_rate = clk_rate;
@@ -9714,6 +10045,7 @@ int ipa3_set_required_perf_profile(enum ipa_voltage_level floor_voltage,
 		IPADBG_LOW("clocks are gated, not setting rate\n");
 	}
 	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+#endif
 	IPADBG_LOW("Done\n");
 
 	return 0;
@@ -10177,14 +10509,18 @@ static int ipa3_alloc_gsi_channel(void)
 	return ret;
 }
 
+static void ipa3_napi_lan_set_ready(bool ready);
+
 static inline void ipa3_enable_napi_lan_rx(void)
 {
 	if (ipa3_ctx->lan_rx_napi_enable)
 		napi_enable(&ipa3_ctx->napi_lan_rx);
+	ipa3_napi_lan_set_ready(true);
 }
 
 static inline void ipa3_disable_napi_lan_rx(void)
 {
+	ipa3_napi_lan_set_ready(false);
 	if (ipa3_ctx->lan_rx_napi_enable)
 		napi_disable(&ipa3_ctx->napi_lan_rx);
 }
@@ -12291,6 +12627,280 @@ static int ipa3_lan_poll(struct napi_struct *napi, int budget)
 	return rcvd_pkts;
 }
 
+/*
+ * The LAN NAPI settings live in ipa3_ctx (defaults in ipa3_napi_ctx_init())
+ * and are set from the IPA INI file.
+ */
+static void ipa3_napi_pin_lan_threads(void);
+
+/* Defaults for the LAN NAPI settings; called right after ipa3_ctx alloc. */
+static void ipa3_napi_ctx_init(void)
+{
+	mutex_init(&ipa3_ctx->napi_mode_lock);
+	ipa3_ctx->napi_threaded_mode = 1;
+	ipa3_ctx->napi_defer_hard_irqs = 0;
+	ipa3_ctx->napi_gro_flush_timeout = 0;
+	ipa3_ctx->lan_napi_ready = false;
+}
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0))
+/*
+ * Threaded NAPI drains the LAN rings fast enough that most polls end with
+ * napi_complete + a GSI switch back to interrupt mode, roughly doubling the
+ * GSI IRQ rate. With defer_hard_irqs/gro_flush_timeout set, the NAPI core
+ * keeps the instance on a pinned hrtimer for up to defer_hard_irqs empty
+ * polls (napi_complete_done() returns false) before the driver re-arms the
+ * IRQ. Applied to the LAN dummy netdev in both threaded and softirq mode.
+ * Off by default; set via the ipa_napi_defer_hard_irqs and
+ * ipa_napi_gro_flush_timeout IPA INI keys.
+ */
+static struct net_device *ipa3_get_generic_ndev(void)
+{
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0))
+	return &ipa3_ctx->generic_ndev;
+#else
+	return ipa3_ctx->generic_ndev;
+#endif
+}
+
+static void ipa3_napi_update_defer(void)
+{
+	struct net_device *dev;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
+	struct ipa3_sys_context *sys;
+	int ep_idx;
+#endif
+
+	if (!ipa3_ctx ||
+		(!ipa3_ctx->lan_rx_napi_enable && !ipa3_ctx->tx_napi_enable))
+		return;
+
+	dev = ipa3_get_generic_ndev();
+	if (!dev)
+		return;
+
+	/* picked up by NAPIs added to @dev later (LAN tx) */
+	WRITE_ONCE(dev->napi_defer_hard_irqs,
+		ipa3_ctx->napi_defer_hard_irqs);
+	WRITE_ONCE(dev->gro_flush_timeout,
+		ipa3_ctx->napi_gro_flush_timeout);
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
+	/* per-NAPI copies are taken at netif_napi_add() time */
+	if (ipa3_ctx->lan_rx_napi_enable) {
+		WRITE_ONCE(ipa3_ctx->napi_lan_rx.defer_hard_irqs,
+			ipa3_ctx->napi_defer_hard_irqs);
+		WRITE_ONCE(ipa3_ctx->napi_lan_rx.gro_flush_timeout,
+			ipa3_ctx->napi_gro_flush_timeout);
+	}
+
+	ep_idx = ipa_get_ep_mapping(IPA_CLIENT_APPS_LAN_PROD);
+	if (ep_idx == IPA_EP_NOT_ALLOCATED || !ipa3_ctx->ep[ep_idx].valid)
+		return;
+	sys = ipa3_ctx->ep[ep_idx].sys;
+	if (sys && sys->napi_tx_enable) {
+		WRITE_ONCE(sys->napi_tx.defer_hard_irqs,
+			ipa3_ctx->napi_defer_hard_irqs);
+		WRITE_ONCE(sys->napi_tx.gro_flush_timeout,
+			ipa3_ctx->napi_gro_flush_timeout);
+	}
+#endif
+	IPADBG("LAN NAPI defer_hard_irqs=%u gro_flush_timeout=%lu ns\n",
+		ipa3_ctx->napi_defer_hard_irqs,
+		ipa3_ctx->napi_gro_flush_timeout);
+}
+
+/*
+ * Switch the LAN NAPIs between kthread and softirq to match
+ * ipa3_ctx->napi_threaded_mode. Before the LAN NAPIs are enabled the mode
+ * is only recorded. The NAPI core moves an instance that is being polled on
+ * its next napi_schedule(), so this is safe with traffic running.
+ * Re-enabling creates new napi/ipa_lan-* threads. Called with
+ * napi_mode_lock held.
+ */
+static int ipa3_napi_apply_threaded(void)
+{
+	struct net_device *dev;
+	int ret;
+
+	if (!ipa3_ctx ||
+		(!ipa3_ctx->lan_rx_napi_enable && !ipa3_ctx->tx_napi_enable))
+		return 0;
+
+	if (!ipa3_ctx->lan_napi_ready) {
+		IPADBG("LAN NAPI mode %d recorded, applied at NAPI enable\n",
+			ipa3_ctx->napi_threaded_mode);
+		return 0;
+	}
+
+	dev = ipa3_get_generic_ndev();
+	if (!dev)
+		return 0;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0))
+	ret = dev_set_threaded(dev, ipa3_ctx->napi_threaded_mode == 1 ?
+		NETDEV_NAPI_THREADED_ENABLED : NETDEV_NAPI_THREADED_DISABLED);
+#else
+	ret = dev_set_threaded(dev, ipa3_ctx->napi_threaded_mode == 1);
+#endif
+#else
+	/* Threaded NAPI is unavailable; softirq mode is already active. */
+	ret = ipa3_ctx->napi_threaded_mode == 0 ? 0 : -EOPNOTSUPP;
+#endif
+	if (ret) {
+		IPAERR("failed to set threaded NAPI=%d on %s rc=%d\n",
+			ipa3_ctx->napi_threaded_mode, dev->name, ret);
+		return ret;
+	}
+	ipa3_ctx->napi_threaded = (ipa3_ctx->napi_threaded_mode == 1);
+	IPADBG("LAN NAPI mode %s\n",
+		ipa3_ctx->napi_threaded ? "threaded" : "softirq");
+	/* threads are new after 0->1 */
+	ipa3_napi_pin_lan_threads();
+	return 0;
+}
+
+/*
+ * "ipa_napi_threaded" from the IPA INI file (0 softirq, 1 threaded). The
+ * INI file is parsed before the LAN NAPIs are enabled, so the mode is
+ * recorded here and applied at NAPI enable.
+ */
+static void __maybe_unused ipa3_napi_threaded_from_ini(int mode)
+{
+	int old;
+
+	mutex_lock(&ipa3_ctx->napi_mode_lock);
+	old = ipa3_ctx->napi_threaded_mode;
+	if (mode >= 0 && mode != old) {
+		ipa3_ctx->napi_threaded_mode = mode;
+		if (ipa3_napi_apply_threaded())
+			ipa3_ctx->napi_threaded_mode = old;
+	}
+	mutex_unlock(&ipa3_ctx->napi_mode_lock);
+}
+
+/*
+ * Called after the LAN NAPIs are enabled (ready) and before they are
+ * disabled. Applies a mode recorded while they were not enabled.
+ */
+static void ipa3_napi_lan_set_ready(bool ready)
+{
+	mutex_lock(&ipa3_ctx->napi_mode_lock);
+	ipa3_ctx->lan_napi_ready = ready;
+	if (ready &&
+		ipa3_ctx->napi_threaded != (ipa3_ctx->napi_threaded_mode == 1) &&
+		ipa3_napi_apply_threaded())
+		ipa3_ctx->napi_threaded_mode = ipa3_ctx->napi_threaded ? 1 : 0;
+	mutex_unlock(&ipa3_ctx->napi_mode_lock);
+}
+
+/*
+ * "ipa_napi_defer_hard_irqs" / "ipa_napi_gro_flush_timeout" from the IPA
+ * INI file, applied to the LAN NAPIs. A negative value means the key is
+ * absent and keeps the current setting.
+ */
+static void __maybe_unused ipa3_napi_defer_from_ini(int defer_hard_irqs,
+	long gro_flush_timeout)
+{
+	if (defer_hard_irqs < 0 && gro_flush_timeout < 0)
+		return;
+
+	if (defer_hard_irqs >= 0)
+		ipa3_ctx->napi_defer_hard_irqs = defer_hard_irqs;
+	if (gro_flush_timeout >= 0)
+		ipa3_ctx->napi_gro_flush_timeout = gro_flush_timeout;
+	ipa3_napi_update_defer();
+}
+#else
+static inline void ipa3_napi_update_defer(void) {}
+static void ipa3_napi_lan_set_ready(bool ready) {}
+static inline void __maybe_unused ipa3_napi_threaded_from_ini(int mode) {}
+static inline void __maybe_unused ipa3_napi_defer_from_ini(
+	int defer_hard_irqs, long gro_flush_timeout) {}
+#endif
+
+/*
+ * CPU affinity of the LAN NAPI kthreads in threaded mode.
+ * napi/ipa_lan-<id>: the RX thread has a hashed id, the LAN_PROD TX
+ * completion thread has id 0 (TX NAPIs are not hashed).
+ * The threads are allowed on CPU 2-3, the online ones of them, else on
+ * all CPUs. Applied when the threads are created (boot, LAN_PROD setup,
+ * threaded mode 0->1).
+ * Only the thread affinity is changed, not the GSI IRQ affinity.
+ */
+#define IPA_NAPI_LAN_DFLT_CPU_FIRST 2
+#define IPA_NAPI_LAN_DFLT_CPU_LAST 3
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+/* Online CPUs in the default range, or all possible CPUs if none is. */
+static void ipa3_napi_lan_dflt_mask(struct cpumask *mask)
+{
+	int cpu;
+
+	cpumask_clear(mask);
+	for (cpu = IPA_NAPI_LAN_DFLT_CPU_FIRST;
+	     cpu <= IPA_NAPI_LAN_DFLT_CPU_LAST && cpu < nr_cpu_ids; cpu++)
+		if (cpu_online(cpu))
+			cpumask_set_cpu(cpu, mask);
+	if (cpumask_empty(mask))
+		cpumask_copy(mask, cpu_possible_mask);
+}
+
+static void ipa3_napi_pin_thread(struct napi_struct *napi, const char *name)
+{
+	struct task_struct *thread = READ_ONCE(napi->thread);
+	cpumask_var_t mask;
+	int ret;
+
+	if (!thread)
+		return;
+	if (!zalloc_cpumask_var(&mask, GFP_KERNEL))
+		return;
+	ipa3_napi_lan_dflt_mask(mask);
+	ret = set_cpus_allowed_ptr(thread, mask);
+	if (ret)
+		IPAERR("LAN NAPI %s: pin %s pid %d to cpus %*pbl failed rc=%d\n",
+			name, thread->comm, task_pid_nr(thread),
+			cpumask_pr_args(mask), ret);
+	else
+		IPADBG("LAN NAPI %s: %s pid %d cpus %*pbl\n", name,
+			thread->comm, task_pid_nr(thread),
+			cpumask_pr_args(mask));
+	free_cpumask_var(mask);
+}
+#endif
+
+/* Pin the LAN_PROD TX completion NAPI thread; called after napi_enable(). */
+void ipa3_napi_pin_lan_tx(struct napi_struct *napi)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+	if (ipa3_ctx && ipa3_ctx->napi_threaded && napi)
+		ipa3_napi_pin_thread(napi, "tx");
+#endif
+}
+
+static void ipa3_napi_pin_lan_threads(void)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+	struct ipa3_sys_context *sys;
+	int ep_idx;
+
+	if (!ipa3_ctx || !ipa3_ctx->napi_threaded)
+		return;
+
+	if (ipa3_ctx->lan_rx_napi_enable)
+		ipa3_napi_pin_thread(&ipa3_ctx->napi_lan_rx, "rx");
+
+	ep_idx = ipa_get_ep_mapping(IPA_CLIENT_APPS_LAN_PROD);
+	if (ep_idx == IPA_EP_NOT_ALLOCATED || !ipa3_ctx->ep[ep_idx].valid)
+		return;
+	sys = ipa3_ctx->ep[ep_idx].sys;
+	if (sys && sys->napi_tx_enable)
+		ipa3_napi_pin_thread(&sys->napi_tx, "tx");
+#endif
+}
+
 static inline void ipa3_enable_napi_netdev(void)
 {
 	struct net_device *dummy_ndev = NULL;
@@ -12307,6 +12917,9 @@ static inline void ipa3_enable_napi_netdev(void)
 		}
 		dummy_ndev = ipa3_ctx->generic_ndev;
 #endif
+		/* Name shows up in the NAPI kthread: napi/ipa_lan-<id> */
+		if (dummy_ndev)
+			strscpy(dummy_ndev->name, "ipa_lan", IFNAMSIZ);
 
 		if(ipa3_ctx->lan_rx_napi_enable) {
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(6, 0, 14))
@@ -12322,6 +12935,8 @@ static inline void ipa3_enable_napi_netdev(void)
 				NAPI_WEIGHT);
 #endif
 		}
+		/* Threaded mode is applied after napi_enable() by set_ready */
+		ipa3_napi_update_defer();
 	}
 }
 
@@ -12533,6 +13148,7 @@ static int ipa3_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->wan_rx_ring_size = resource_p->wan_rx_ring_size;
 	ipa3_ctx->lan_rx_ring_size = resource_p->lan_rx_ring_size;
 	ipa3_ctx->ipa_wan_skb_page = resource_p->ipa_wan_skb_page;
+	ipa3_ctx->lan_common_page_pool = resource_p->lan_common_page_pool;
 	ipa3_ctx->uc_ctx.ipa_use_uc_holb_monitor =
 		resource_p->ipa_use_uc_holb_monitor;
 	ipa3_ctx->uc_ctx.holb_monitor.poll_period =
@@ -12587,6 +13203,8 @@ static int ipa3_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->lan_rx_napi_enable = resource_p->lan_rx_napi_enable;
 	ipa3_ctx->tx_napi_enable = resource_p->tx_napi_enable;
 	ipa3_ctx->tx_poll = resource_p->tx_poll;
+	/* softirq until ipa3_napi_lan_set_ready() applies the mode */
+	ipa3_ctx->napi_threaded = false;
 	ipa3_ctx->cesta_enable = resource_p->cesta_enable;
 	ipa3_ctx->ipa_gpi_event_rp_ddr = resource_p->ipa_gpi_event_rp_ddr;
 	ipa3_ctx->rmnet_ctl_enable = resource_p->rmnet_ctl_enable;
@@ -12598,6 +13216,18 @@ static int ipa3_pre_init(const struct ipa3_plat_drv_res *resource_p,
                         resource_p->ipa_gen_rx_cmn_page_pool_sz_factor);
         ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor = get_ipa_gen_rx_cmn_temp_pool_size(
                         resource_p->ipa_gen_rx_cmn_temp_pool_sz_factor);
+	ipa3_ctx->ipa_lan_coal_page_pool_sz_factor =
+		resource_p->lan_coal_page_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_coal_temp_pool_sz_factor =
+		resource_p->lan_coal_temp_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_page_pool_sz_factor =
+		resource_p->lan_cmn_page_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_temp_pool_sz_factor =
+		resource_p->lan_cmn_temp_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR;
 	ipa3_ctx->ipa_config_is_auto = resource_p->ipa_config_is_auto;
 	ipa3_ctx->ipa_mhi_proxy = resource_p->ipa_mhi_proxy;
 	ipa3_ctx->max_num_smmu_cb = resource_p->max_num_smmu_cb;
@@ -13386,6 +14016,7 @@ static int ipa3_v2x_vm_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->wan_rx_ring_size = resource_p->wan_rx_ring_size;
 	ipa3_ctx->lan_rx_ring_size = resource_p->lan_rx_ring_size;
 	ipa3_ctx->ipa_wan_skb_page = resource_p->ipa_wan_skb_page;
+	ipa3_ctx->lan_common_page_pool = resource_p->lan_common_page_pool;
 	ipa3_ctx->uc_ctx.ipa_use_uc_holb_monitor =
 		resource_p->ipa_use_uc_holb_monitor;
 	ipa3_ctx->uc_ctx.holb_monitor.poll_period =
@@ -13440,6 +14071,8 @@ static int ipa3_v2x_vm_pre_init(const struct ipa3_plat_drv_res *resource_p,
 	ipa3_ctx->lan_rx_napi_enable = resource_p->lan_rx_napi_enable;
 	ipa3_ctx->tx_napi_enable = resource_p->tx_napi_enable;
 	ipa3_ctx->tx_poll = resource_p->tx_poll;
+	/* softirq until ipa3_napi_lan_set_ready() applies the mode */
+	ipa3_ctx->napi_threaded = false;
 	ipa3_ctx->cesta_enable = resource_p->cesta_enable;
 	ipa3_ctx->ipa_gpi_event_rp_ddr = resource_p->ipa_gpi_event_rp_ddr;
 	ipa3_ctx->rmnet_ctl_enable = resource_p->rmnet_ctl_enable;
@@ -13450,6 +14083,18 @@ static int ipa3_v2x_vm_pre_init(const struct ipa3_plat_drv_res *resource_p,
                         resource_p->ipa_gen_rx_cmn_page_pool_sz_factor);
         ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor = get_ipa_gen_rx_cmn_temp_pool_size(
                         resource_p->ipa_gen_rx_cmn_temp_pool_sz_factor);
+	ipa3_ctx->ipa_lan_coal_page_pool_sz_factor =
+		resource_p->lan_coal_page_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_coal_temp_pool_sz_factor =
+		resource_p->lan_coal_temp_pool_sz_factor_dt ?:
+		IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_page_pool_sz_factor =
+		resource_p->lan_cmn_page_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR;
+	ipa3_ctx->ipa_lan_cmn_temp_pool_sz_factor =
+		resource_p->lan_cmn_temp_pool_sz_factor_dt ?:
+		IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR;
 	ipa3_ctx->ipa_config_is_auto = resource_p->ipa_config_is_auto;
 	ipa3_ctx->ipa_mhi_proxy = resource_p->ipa_mhi_proxy;
 	ipa3_ctx->max_num_smmu_cb = resource_p->max_num_smmu_cb;
@@ -13979,28 +14624,29 @@ static int get_ipa_dts_pm_info(struct platform_device *pdev,
 		return -EFAULT;
 	}
 
-	/* read turbo_l1 AB IB value */
-	result = of_property_read_u32_array(pdev->dev.of_node,
-			"qcom,turbo_l1",
-			ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L1],
-			ipa_drv_res->icc_num_paths *
-			IPA_ICC_TYPE_MAX);
-	if (result) {
-		IPAERR("invalid property qcom,turbo\n");
-		return -EFAULT;
-	}
+	if (ipa_drv_res->ipa_hw_type >= IPA_HW_v7_0) {
+		/* read turbo_l1 AB IB value */
+		result = of_property_read_u32_array(pdev->dev.of_node,
+				"qcom,turbo_l1",
+				ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L1],
+				ipa_drv_res->icc_num_paths *
+				IPA_ICC_TYPE_MAX);
+		if (result) {
+			IPAERR("invalid property qcom,turbo\n");
+			return -EFAULT;
+		}
 
-	/* read turbo_l3 AB IB value */
-	result = of_property_read_u32_array(pdev->dev.of_node,
-			"qcom,turbo_l3",
-			ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L3],
-			ipa_drv_res->icc_num_paths *
-			IPA_ICC_TYPE_MAX);
-	if (result) {
-		IPAERR("invalid property qcom,turbo\n");
-		return -EFAULT;
+		/* read turbo_l3 AB IB value */
+		result = of_property_read_u32_array(pdev->dev.of_node,
+				"qcom,turbo_l3",
+				ipa_drv_res->icc_clk_val[IPA_ICC_TURBO_L3],
+				ipa_drv_res->icc_num_paths *
+				IPA_ICC_TYPE_MAX);
+		if (result) {
+			IPAERR("invalid property qcom,turbo\n");
+			return -EFAULT;
+		}
 	}
-
 	result = of_property_read_u32_array(pdev->dev.of_node,
 		"qcom,throughput-threshold",
 		ipa_drv_res->pm_init.default_threshold,
@@ -14084,6 +14730,48 @@ static void get_dts_tx_wrapper_cache_size(struct platform_device *pdev,
 		ipa_drv_res->tx_wrapper_cache_max_size);
 }
 
+
+static void get_dts_ipa_lan_common_page_pool(struct platform_device *pdev,
+	struct ipa3_plat_drv_res *ipa_drv_res)
+{
+	ipa_drv_res->lan_common_page_pool = of_property_read_bool(
+		pdev->dev.of_node, "qcom,ipa-lan-common-page-pool");
+	IPADBG("lan_common_page_pool is set to %d\n",
+		ipa_drv_res->lan_common_page_pool);
+}
+
+/* Read an optional DT pool size factor in 1..max; 0 if absent or invalid. */
+static u32 get_dts_pool_sz_factor(struct platform_device *pdev,
+	const char *prop, u32 max)
+{
+	u32 val;
+
+	if (of_property_read_u32(pdev->dev.of_node, prop, &val))
+		return 0;
+	if (val < 1 || val > max) {
+		IPAERR("Invalid DT %s %u (1..%u), ignored\n", prop, val, max);
+		return 0;
+	}
+	IPADBG("DT %s = %u\n", prop, val);
+	return val;
+}
+
+static void get_dts_ipa_lan_pool_sz_factors(struct platform_device *pdev,
+	struct ipa3_plat_drv_res *ipa_drv_res)
+{
+	ipa_drv_res->lan_coal_page_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-coal-page-pool-sz-factor",
+		IPA_LAN_COAL_PAGE_POOL_SZ_FACTOR_MAX);
+	ipa_drv_res->lan_coal_temp_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-coal-temp-pool-sz-factor",
+		IPA_LAN_COAL_TEMP_POOL_SZ_FACTOR_MAX);
+	ipa_drv_res->lan_cmn_page_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-cmn-page-pool-sz-factor",
+		IPA_LAN_CMN_PAGE_POOL_SZ_FACTOR_MAX);
+	ipa_drv_res->lan_cmn_temp_pool_sz_factor_dt = get_dts_pool_sz_factor(
+		pdev, "qcom,ipa-lan-cmn-temp-pool-sz-factor",
+		IPA_LAN_CMN_TEMP_POOL_SZ_FACTOR_MAX);
+}
 
 static void get_dts_ipa_gen_rx_cmn_page_pool_sz_factor(struct platform_device *pdev,
                 struct ipa3_plat_drv_res *ipa_drv_res)
@@ -14920,6 +15608,10 @@ static int get_ipa_dts_configuration(struct platform_device *pdev,
 	get_dts_tx_wrapper_cache_size(pdev, ipa_drv_res);
 
 	get_dts_ipa_gen_rx_cmn_page_pool_sz_factor(pdev, ipa_drv_res);
+
+	get_dts_ipa_lan_common_page_pool(pdev, ipa_drv_res);
+
+	get_dts_ipa_lan_pool_sz_factors(pdev, ipa_drv_res);
 
         get_dts_ipa_gen_rx_cmn_temp_pool_sz_factor(pdev, ipa_drv_res);
 
@@ -16265,6 +16957,11 @@ static void ipa_populate_ini_values(struct ipa3_plat_drv_res *ipa_drv_res)
 		if (ipa3_ctx->ipa_config_is_auto) {
 			ipa3_ctx->ipa_wan_skb_page = false;
 			IPADBG("auto platform: wan skb page disabled\n");
+			ipa_drv_res->ipa_disable_per_flow_stats = true;
+			ipa3_ctx->max_ipv4_accel_conn = IPA_MAX_ACCEL_CONNECTIONS_V4;
+			ipa3_ctx->max_ipv6_accel_conn = IPA_MAX_ACCEL_CONNECTIONS_V6;
+			IPADBG("AUTO platform: per-flow stats disabled %d, max_ipv4_accel_conn %d, max_ipv6_accel_conn %d\n",
+				ipa_drv_res->ipa_disable_per_flow_stats, ipa3_ctx->max_ipv4_accel_conn, ipa3_ctx->max_ipv6_accel_conn);
 		} else {
 			ipa3_ctx->ipa_wan_skb_page = ipa_drv_res->ipa_wan_skb_page;
 			IPADBG("wan use skb page: %d\n", ipa_drv_res->ipa_wan_skb_page);
@@ -16295,6 +16992,32 @@ static void ipa_populate_ini_values(struct ipa3_plat_drv_res *ipa_drv_res)
 			ipa3_ctx->ipa_gen_rx_cmn_temp_pool_sz_factor = ipa_drv_res->ipa_gen_rx_cmn_temp_pool_sz_factor;
 			IPADBG("ipa_gen_rx_cmn_temp_pool_sz_factor: %d\n", ipa_drv_res->ipa_gen_rx_cmn_temp_pool_sz_factor);
 		}
+		/* INI LAN_COAL pool factors, if set, override DT. */
+		if (ipa_drv_res->ipa_lan_coal_page_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_coal_page_pool_sz_factor =
+				ipa_drv_res->ipa_lan_coal_page_pool_sz_factor;
+			IPADBG("ipa_lan_coal_page_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_coal_page_pool_sz_factor);
+		}
+		if (ipa_drv_res->ipa_lan_coal_temp_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_coal_temp_pool_sz_factor =
+				ipa_drv_res->ipa_lan_coal_temp_pool_sz_factor;
+			IPADBG("ipa_lan_coal_temp_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_coal_temp_pool_sz_factor);
+		}
+		/* INI LAN common pool factors, if set, override DT. */
+		if (ipa_drv_res->ipa_lan_cmn_page_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_cmn_page_pool_sz_factor =
+				ipa_drv_res->ipa_lan_cmn_page_pool_sz_factor;
+			IPADBG("ipa_lan_cmn_page_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_cmn_page_pool_sz_factor);
+		}
+		if (ipa_drv_res->ipa_lan_cmn_temp_pool_sz_factor) {
+			ipa3_ctx->ipa_lan_cmn_temp_pool_sz_factor =
+				ipa_drv_res->ipa_lan_cmn_temp_pool_sz_factor;
+			IPADBG("ipa_lan_cmn_temp_pool_sz_factor: %u\n",
+				ipa_drv_res->ipa_lan_cmn_temp_pool_sz_factor);
+		}
 	}
 
 	/* Set NAT Statistics Mode */
@@ -16313,6 +17036,11 @@ static void ipa_populate_ini_values(struct ipa3_plat_drv_res *ipa_drv_res)
 	/* Pipes for which BE_FLOW (metadata bit 29) should not be set */
 	ipa3_ctx->disable_flow_control_mask = ipa_drv_res->disable_flow_control_mask;
 	IPADBG("disable_flow_control_mask: 0x%llx\n", ipa3_ctx->disable_flow_control_mask);
+
+	/* LAN NAPI mode and IRQ deferral; absent keys keep the current value */
+	ipa3_napi_threaded_from_ini(ipa_drv_res->napi_threaded_ini);
+	ipa3_napi_defer_from_ini(ipa_drv_res->napi_defer_hard_irqs_ini,
+		ipa_drv_res->napi_gro_flush_timeout_ini);
 
 	if (ipa_is_ready())
 		return;
@@ -16866,6 +17594,13 @@ static void ipa3_deepsleep_suspend(void)
 	/*Freeing memory allocated for coalesing and dma task*/
 	ipa3_free_coal_close_frame();
 	ipa3_free_dma_task_for_gsi();
+
+#ifdef CONFIG_IPA_TURBO_L3_CGC_WA_QCTDD12833862
+	/* Close CGCs while IPAHAL is still valid. */
+	ipa3_exit_turbo_l3_before_gating();
+	/* The final client release must not access destroyed IPAHAL. */
+	ipa3_ctx->turbo_l3_cgcs_open = false;
+#endif
 	/*Destroying ipa hal module*/
 	ipahal_destroy();
 	ipa3_ctx->ipa_initialization_complete = false;
@@ -17360,6 +18095,7 @@ static int __init ipa_module_init(void)
 		return -ENOMEM;
 	}
 	mutex_init(&ipa3_ctx->lock);
+	ipa3_napi_ctx_init();
 	INIT_LIST_HEAD(&ipa3_ctx->ipa_ready_cb_list);
 
 	if (running_emulation) {
@@ -17375,11 +18111,15 @@ subsys_initcall(ipa_module_init);
 
 static void __exit ipa_module_exit(void)
 {
+	/* Stop and drain IPA unit tests before tearing down driver state. */
+	ipa_ut_module_exit();
+
 	/*
-	 * Unhook the GSI diag sink BEFORE anything else: gsi.ko outlives ipa.ko
-	 * (ipa depends on gsi), so a GSIDBG/GSIERR after this point must not call
-	 * ipa3_diag_log_write in about-to-be-freed ipa.ko text. Then tear down
-	 * /dev/diag_ipa so its fops are gone before the module text is unmapped.
+	 * After stopping the unit tests, unhook the GSI diag sink before any other
+	 * teardown: gsi.ko outlives ipa.ko (ipa depends on gsi), so a
+	 * GSIDBG/GSIERR after this point must not call ipa3_diag_log_write in
+	 * about-to-be-freed ipa.ko text. Then tear down /dev/diag_ipa so its fops
+	 * are gone before the module text is unmapped.
 	 */
 	gsi_register_diag_sink(NULL);
 	ipa3_diag_log_cleanup();
@@ -17412,11 +18152,11 @@ static void __exit ipa_module_exit(void)
 
 		list_for_each_entry_safe(node, tmp, &ipa3_ctx->qos_config_list, list) {
 			list_del(&node->list);
-			if (node->config.proc_ctx_hdl)
-				__ipa3_release_hdr_proc_ctx(node->config.proc_ctx_hdl);
+			ipa3_qos_node_release_rules(node);
 			kfree(node);
 		}
 	}
+	cancel_work_sync(&update_drop_stats_work);
 	kfree(ipa3_ctx);
 	ipa3_ctx = NULL;
 }

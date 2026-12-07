@@ -32,6 +32,18 @@ config IPA3_REGDUMP_IPA_6_0
         help
           Long description of export IPA3_REGDUMP_IPA_6_0
 
+config IPA_TURBO_L3_CGC_WA_QCTDD12833862
+        bool "IPA Turbo_L3 CGC workaround"
+        help
+          Enable the IPA 7 Turbo_L3 clock-gating control workaround for
+          QCTDD12833862.
+
+config IPA7_ETH_NON_IP_FLT_ASSERT_QCTDD12964189
+        bool "Warn on IPA7 Ethernet non-IP filtering rules"
+        help
+          Warn when IPA7 Ethernet non-IP filtering rules are installed because
+          the required hardware workaround is not implemented.
+
 config IPA_KERNEL_TESTS_MODULE
         tristate "Short description of export IPA_KERNEL_TESTS_MODULE"
         help
@@ -56,6 +68,20 @@ config IPA_IPSEC_NEXTIV_WA
         bool "Short description of export IPA_IPSEC_NEXTIV_WA"
         help
           Long description of export IPA_IPSEC_NEXTIV_WA
+
+config IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539
+        bool "Short description of export IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539"
+        help
+          Long description of export IPA7_DSCP_ECN_EXCEPTION_WA_QCTDD12782539
+
+config IPA_HOLB_TIMER_WA_QCTDD14134050
+	bool "IPA HOLB timer programming-order workaround"
+        help
+	  Clear the HOLB timer before disabling HOLB on APPS-controlled
+	  producers on IPA7 and later to avoid the TX stall described in
+	  QCTDD14134050. These are IPA consumer endpoints driven by APPS.
+	  Keep the timer zero after disabling HOLB. Program a requested timer
+	  only after HOLB is enabled.
 
 config ECM_IPA
         tristate "Short description of export CONFIG_ECM_IPA"
@@ -86,3 +112,12 @@ config ECM_CONVERGENCE
         bool "Short description of export ECM_CONVERGENCE"
         help
           Long description of export ECM_CONVERGENCE
+config IPA_TETH_STATS_WA_QCTDD12730570
+        bool "Short description of export IPA_TETH_STATS_WA_QCTDD12730570"
+        help
+          Long description of export IPA_TETH_STATS_WA_QCTDD12730570
+
+config IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598
+        bool "Short description of export IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598"
+        help
+          Long description of export IPA7_NON_IP_RT_CACHE_WA_QCTDD12664598

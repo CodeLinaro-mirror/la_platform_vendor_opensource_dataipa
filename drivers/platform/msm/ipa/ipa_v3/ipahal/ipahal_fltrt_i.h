@@ -31,6 +31,20 @@ enum ipa_fltrt_equations {
 	IPA_FL_EQ,
 	IPA_IS_FRAG,
 	IPA_IS_PURE_ACK,
+	/*
+	 * IPA v7.0+ native L2 equations (HW EN_EQs bits 16-23, see HPG Table 2-14).
+	 * The enum index here is only a SW handle; the actual HW bit position is
+	 * taken from ipahal_fltrt_obj.eq_bitfield[]. These are supported only on
+	 * IPA_HW_v7_0 and above; older targets map them to 0xFF (unsupported).
+	 */
+	IPA_SRC_MAC_EQ,
+	IPA_DEST_MAC_EQ,
+	IPA_SRC_MAC_RANGE_EQ,
+	IPA_DEST_MAC_RANGE_EQ,
+	IPA_ETHERTYPE_RANGE_EQ,
+	IPA_S_TAG_EQ,
+	IPA_C_TAG_EQ,
+	IPA_DSA_TAG_EQ,
 	IPA_EQ_MAX,
 };
 
