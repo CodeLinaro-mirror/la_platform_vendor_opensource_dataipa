@@ -985,20 +985,23 @@ int ipa3_qmi_filter_request_ex_send(
 		return -EINVAL;
 	}
 
-	for (i = 0; i < req->filter_spec_ex_list_len; i++) {
-		if ((req->filter_spec_ex_list[i].ip_type !=
-			QMI_IPA_IP_TYPE_V4_V01) &&
-			(req->filter_spec_ex_list[i].ip_type !=
-			QMI_IPA_IP_TYPE_V6_V01))
-			return -EINVAL;
-		if (req->filter_spec_ex_list[i].is_mux_id_valid == false)
-			return -EINVAL;
-		if ((req->filter_spec_ex_list[i].filter_action <=
-			QMI_IPA_FILTER_ACTION_INVALID_V01) ||
-			(req->filter_spec_ex_list[i].filter_action >
-			QMI_IPA_FILTER_ACTION_EXCEPTION_V01))
-			return -EINVAL;
+	if(req->filter_spec_ex_list_valid) {
+		for (i = 0; i < req->filter_spec_ex_list_len; i++) {
+			if ((req->filter_spec_ex_list[i].ip_type !=
+				QMI_IPA_IP_TYPE_V4_V01) &&
+				(req->filter_spec_ex_list[i].ip_type !=
+				QMI_IPA_IP_TYPE_V6_V01))
+				return -EINVAL;
+			if (req->filter_spec_ex_list[i].is_mux_id_valid == false)
+				return -EINVAL;
+			if ((req->filter_spec_ex_list[i].filter_action <=
+				QMI_IPA_FILTER_ACTION_INVALID_V01) ||
+				(req->filter_spec_ex_list[i].filter_action >
+				QMI_IPA_FILTER_ACTION_EXCEPTION_V01))
+				return -EINVAL;
+		}
 	}
+
 	mutex_lock(&ipa3_qmi_lock);
 	if (ipa3_qmi_ctx != NULL) {
 		/* cache the qmi_filter_request */
@@ -2001,7 +2004,7 @@ static struct qmi_msg_handler client_handlers[] = {
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_IPA_INSTALL_UL_FIREWALL_RULES_IND_V01,
-		.ei = ipa3_install_fltr_rule_req_msg_data_v01_ei,
+		.ei = ipa3_configure_ul_firewall_rules_ind_msg_data_v01_ei,
 		.decoded_size = sizeof(
 			struct ipa_configure_ul_firewall_rules_ind_msg_v01),
 		.fn = ipa3_q6_clnt_install_firewall_rules_ind_cb,
