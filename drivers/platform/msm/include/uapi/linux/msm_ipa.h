@@ -206,6 +206,7 @@
  * for LAN stats via HW.
  */
 #define IPA_MAX_NUM_HW_PATH_CLIENTS 16
+#define IPA_MAX_NUM_HW_PATH_CLIENTS_V2 100
 
 /**
  * max number of destination pipes possible for a client.
@@ -228,7 +229,12 @@
 #define IPA_FLT_RT_HW_COUNTER (120)
 #define IPA_FLT_RT_SW_COUNTER \
 	(IPA_MAX_FLT_RT_CNT_INDEX - IPA_FLT_RT_HW_COUNTER)
+#define IPA_MAX_FLT_RT_CNT_INDEX_V2 (208)
+#define IPA_FLT_RT_HW_COUNTER_V2 (200)
+#define IPA_FLT_RT_SW_COUNTER_V2 \
+	(IPA_MAX_FLT_RT_CNT_INDEX_V2 - IPA_FLT_RT_HW_COUNTER_V2)
 #define IPA_MAX_FLT_RT_CLIENTS 60
+#define IPA_MAX_FLT_RT_CLIENTS_V2 100
 
 /**
  * Max number of ports/IPs IPPT exception
@@ -3556,6 +3562,16 @@ struct ipa_lan_client_cntr_index {
 };
 
 /**
+ * struct ipa_lan_wan_client_cntr_index
+ * @wan_cnt_idx: H/w counter index for WAN stats
+ * @lan_cnt_idx: H/w counter index for LAN stats
+ */
+struct ipa_lan_wan_client_cntr_index {
+	__u8 wan_cnt_idx;
+	__u8 lan_cnt_idx;
+};
+
+/**
  * struct ipa_tether_device_info - tether device info indicated from IPACM
  * @ul_src_pipe: Source pipe of the lan client.
  * @hdr_len: Header length of the client.
@@ -3570,6 +3586,27 @@ struct ipa_tether_device_info {
 	struct ipa_lan_client lan_client[IPA_MAX_NUM_HW_PATH_CLIENTS];
 	struct ipa_lan_client_cntr_index
 		lan_client_indices[IPA_MAX_NUM_HW_PATH_CLIENTS];
+	struct ipa_lan_wan_client_cntr_index
+		lan_wan_client_indices[IPA_MAX_NUM_HW_PATH_CLIENTS];
+};
+
+/**
+ * struct ipa_tether_device_info_v2 - tether device info for expanded stats
+ * @ul_src_pipe: Source pipe of the lan client.
+ * @hdr_len: Header length of the client.
+ * @num_clients: Number of clients connected.
+ */
+struct ipa_tether_device_info_v2 {
+	__s32 ul_src_pipe;
+	__u8 hdr_len;
+	__u8 padding1;
+	__u16 padding2;
+	__u32 num_clients;
+	struct ipa_lan_client lan_client[IPA_MAX_NUM_HW_PATH_CLIENTS_V2];
+	struct ipa_lan_client_cntr_index
+		lan_client_indices[IPA_MAX_NUM_HW_PATH_CLIENTS_V2];
+	struct ipa_lan_wan_client_cntr_index
+		lan_wan_client_indices[IPA_MAX_NUM_HW_PATH_CLIENTS_V2];
 };
 
 /**

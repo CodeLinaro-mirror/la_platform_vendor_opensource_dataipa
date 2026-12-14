@@ -1212,6 +1212,9 @@ int ipa3_eth_connect(
 				IPAERR("Could not determine IPA ezmesh mode\n");
 				return result;
 		}
+	} else if ((ipa3_ctx->ipa_config_pppoe_mode != IPA_PPPOE_DISABLED) && (inst_id == 0) &&
+			(pipe->traffic_type == IPA_ETH_PIPE_BEST_EFFORT)) {
+		vlan_mode = 0;
 	}
 #endif
 	IPADBG("Vlan mode %d\n", vlan_mode);

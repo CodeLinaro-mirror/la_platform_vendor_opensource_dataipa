@@ -1074,8 +1074,18 @@ static int __ipa_validate_flt_rule(const struct ipa_flt_rule_i *rule,
 #endif
 				IPA_MEM_PART(v4_modem_rt_index_hi) :
 				IPA_MEM_PART(v6_modem_rt_index_hi))) {
-				IPAERR_RL("invalid RT tbl. idx = %d\n", rule->rt_tbl_idx);
-				goto error;
+				if (rule->rt_tbl_hdl) {
+					if (rule->rt_tbl_idx > ((ip == IPA_IP_v4) ?
+						IPA_MEM_PART(v4_apps_rt_index_hi) :
+						IPA_MEM_PART(v6_apps_rt_index_hi))) {
+							IPAERR_RL("invalid RT tbl. idx = %d\n",
+								rule->rt_tbl_idx);
+							goto error;
+					}
+				} else {
+					IPAERR_RL("invalid RT tbl. idx = %d\n", rule->rt_tbl_idx);
+					goto error;
+				}
 			}
 		}
 	} else {
@@ -1115,7 +1125,10 @@ static int __ipa_validate_flt_rule(const struct ipa_flt_rule_i *rule,
 
 	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v4_5) {
 		if (rule->enable_stats && rule->cnt_idx) {
-			if (!ipahal_is_rule_cnt_id_valid(rule->cnt_idx)) {
+			if ((ipa3_ctx->ipa_hw_type >= IPA_HW_v6_0 &&
+				!ipa3_ctx->ipa_config_is_auto)
+				? !ipahal_is_rule_cnt_id_valid_v2(rule->cnt_idx)
+				: !ipahal_is_rule_cnt_id_valid(rule->cnt_idx)) {
 				IPAERR_RL(
 					"invalid cnt_idx %hhu out of range\n",
 					rule->cnt_idx);
@@ -1356,7 +1369,7 @@ static int __ipa_mdfy_flt_rule(struct ipa_flt_rule_mdfy_i *frule,
 	if (__ipa_validate_flt_rule(&frule->rule, &rt_tbl, ip))
 		goto error;
 
-	if (entry->rt_tbl)
+	if (entry->rt_tbl && !ipa3_check_idr_if_freed(entry->rt_tbl))
 		entry->rt_tbl->ref_cnt--;
 
 	entry->rule = frule->rule;
@@ -2280,6 +2293,7 @@ void ipa3_install_dflt_flt_rules(u32 ipa_ep_idx)
 	mutex_lock(&ipa3_ctx->lock);
 	tbl = &ipa3_ctx->flt_tbl[ipa_ep_idx][IPA_IP_v4];
 	rule.action = IPA_PASS_TO_EXCEPTION;
+	rule.max_prio = 255;
 	__ipa_add_flt_rule(tbl, IPA_IP_v4, &rule, true,
 			&ep->dflt_flt4_rule_hdl, false);
 	ipa3_ctx->ctrl->ipa3_commit_flt(IPA_IP_v4);
@@ -2287,6 +2301,7 @@ void ipa3_install_dflt_flt_rules(u32 ipa_ep_idx)
 
 	tbl = &ipa3_ctx->flt_tbl[ipa_ep_idx][IPA_IP_v6];
 	rule.action = IPA_PASS_TO_EXCEPTION;
+	rule.max_prio = 255;
 	__ipa_add_flt_rule(tbl, IPA_IP_v6, &rule, true,
 			&ep->dflt_flt6_rule_hdl, false);
 	ipa3_ctx->ctrl->ipa3_commit_flt(IPA_IP_v6);
